@@ -2331,24 +2331,165 @@ function openCompare(aData, bData) {
 }
 
 function renderMdDiff(aMd, bMd) {
-  const changes = Diff.diffLines(aMd, bMd);
-  let added=0, removed=0;
-  changes.forEach(c => { if(c.added)added+=c.count; if(c.removed)removed+=c.count; });
+  const rows = buildAlignedLineRows(aMd || '', bMd || '');
+  let added = 0, removed = 0, changed = 0;
+  rows.forEach(r => { if (r.type === 'added') added++; else if (r.type === 'removed') removed++; else if (r.type === 'changed') changed++; });
+  const rowsHtml = rows.map(renderDiffRow).join('');
   $('md-diff-output').innerHTML = `
-    <div class="diff-summary"><span class="del">-${removed} 行</span><span class="add">+${added} 行</span><span class="chg">~${Math.min(added,removed)} 处改</span></div>
-    <div class="diff-panels">${buildDiffPanel('left','Unlimited-OCR', changes, 'removed')}
-      ${buildDiffPanel('right','MinerU', changes, 'added')}</div>`;
+    <div class="diff-summary"><span class="del">-${removed} 行</span><span class="add">+${added} 行</span><span class="chg">~${changed} 处改</span></div>
+    <div class="diff-panel">
+      <div class="diff-row diff-row-head">
+        <div class="diff-panel-header left">Unlimited-OCR</div>
+        <div class="diff-panel-header right">MinerU</div>
+      </div>
+      <div class="diff-lines">${rowsHtml}</div>
+    </div>`;
 }
-function buildDiffPanel(side, name, changes, highlight) {
-  const lines = [];
-  for (const c of changes) {
-    let arr = c.value.split('\n'); if(arr.length&&arr[arr.length-1]==='') arr.pop();
-    arr.forEach(t => {
-      if (side==='left') lines.push(c.removed?{t,cls:'removed'}:(c.added?{t:'',cls:'empty'}:{t,cls:'unchanged'}));
-      else lines.push(c.added?{t,cls:'added'}:(c.removed?{t:'',cls:'empty'}:{t,cls:'unchanged'}));
-    });
+
+// 行级 diff：先用 jsdiff 的 diffLines 分块，再把紧邻的"删除行块"和"新增行块"里
+// 内容相似（而非完全一样）的行两两配对成 changed，避免整段被判成"删光重打"，
+// 也为下面的字符级高亮提供配对基础。
+function buildAlignedLineRows(aText, bText) {
+  const changes = Diff.diffLines(aText, bText);
+  const rows = [];
+  let i = 0;
+  while (i < changes.length) {
+    const c = changes[i];
+    if (!c.added && !c.removed) {
+      splitDiffValue(c.value).forEach(t => rows.push({ type: 'same', left: t, right: t }));
+      i++;
+      continue;
+    }
+    const oldLines = [], newLines = [];
+    while (i < changes.length && changes[i].removed) { oldLines.push(...splitDiffValue(changes[i].value)); i++; }
+    while (i < changes.length && changes[i].added) { newLines.push(...splitDiffValue(changes[i].value)); i++; }
+    rows.push(...pairChangedLines(oldLines, newLines));
   }
-  return `<div class="diff-panel"><div class="diff-panel-header ${side}">${name}</div><div class="diff-lines">${lines.map(l=>`<div class="diff-line ${l.cls}">${l.t?escapeHtml(l.t):' '}</div>`).join('')}</div></div>`;
+  return rows;
+}
+
+function splitDiffValue(value) {
+  const arr = value.split('\n');
+  if (arr.length && arr[arr.length - 1] === '') arr.pop();
+  return arr;
+}
+
+const DIFF_SIM_THRESHOLD = 0.4;
+
+// 贪心配对：相似度最高的一对先配上，直至没有候选超过阈值；配不上的行各自算纯删除/纯新增
+function pairChangedLines(oldLines, newLines) {
+  const candidates = [];
+  for (let oi = 0; oi < oldLines.length; oi++) {
+    for (let ni = 0; ni < newLines.length; ni++) {
+      const sim = textSimilarity(oldLines[oi], newLines[ni]);
+      if (sim >= DIFF_SIM_THRESHOLD) candidates.push({ oi, ni, sim });
+    }
+  }
+  candidates.sort((a, b) => b.sim - a.sim);
+  const matched = new Map();
+  const usedNew = new Set();
+  for (const cand of candidates) {
+    if (matched.has(cand.oi) || usedNew.has(cand.ni)) continue;
+    matched.set(cand.oi, cand.ni);
+    usedNew.add(cand.ni);
+  }
+  const rows = [];
+  for (let oi = 0; oi < oldLines.length; oi++) {
+    if (matched.has(oi)) rows.push({ type: 'changed', left: oldLines[oi], right: newLines[matched.get(oi)] });
+    else rows.push({ type: 'removed', left: oldLines[oi], right: '' });
+  }
+  for (let ni = 0; ni < newLines.length; ni++) {
+    if (!usedNew.has(ni)) rows.push({ type: 'added', left: '', right: newLines[ni] });
+  }
+  return rows;
+}
+
+// Dice 系数（字符 bigram 重叠度）：中英文混排都能给出合理相似度，短串退化为整串比较
+function textSimilarity(a, b) {
+  if (a === b) return 1;
+  if (!a || !b) return 0;
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  const bigrams = (s) => {
+    const m = new Map();
+    for (let i = 0; i < s.length - 1; i++) { const g = s.slice(i, i + 2); m.set(g, (m.get(g) || 0) + 1); }
+    return m;
+  };
+  const ma = bigrams(a), mb = bigrams(b);
+  let inter = 0;
+  for (const [g, cnt] of ma) if (mb.has(g)) inter += Math.min(cnt, mb.get(g));
+  let totalA = 0; for (const cnt of ma.values()) totalA += cnt;
+  let totalB = 0; for (const cnt of mb.values()) totalB += cnt;
+  const total = totalA + totalB;
+  return total ? (2 * inter / total) : 1;
+}
+
+// 左右两侧放进同一个 .diff-row（grid 两列），保证同一逻辑行左右等高——
+// 不会因为某一侧文本更长换行撑高，就把后面所有行相对另一侧"挤歪"错位。
+function renderDiffRow(row) {
+  let left, right;
+  if (row.type === 'same') {
+    const t = escapeHtml(row.left) || ' ';
+    left = `<div class="diff-line unchanged">${t}</div>`;
+    right = `<div class="diff-line unchanged">${t}</div>`;
+  } else if (row.type === 'removed') {
+    left = `<div class="diff-line removed">${escapeHtml(row.left) || ' '}</div>`;
+    right = `<div class="diff-line empty"> </div>`;
+  } else if (row.type === 'added') {
+    left = `<div class="diff-line empty"> </div>`;
+    right = `<div class="diff-line added">${escapeHtml(row.right) || ' '}</div>`;
+  } else {
+    // changed：两侧同一行都渲染，内部用字符级 diff 精确高亮具体改动的字符
+    const inline = inlineCharDiffHtml(row.left, row.right);
+    left = `<div class="diff-line changed">${inline.left}</div>`;
+    right = `<div class="diff-line changed">${inline.right}</div>`;
+  }
+  return `<div class="diff-row">${left}${right}</div>`;
+}
+
+// 字符级 diff：两段内容很接近时，精确高亮"具体哪几个字符"变了，而不是整行/整块标色。
+// maxVisible 限制展示字符数（供 Content List 里的长文本块截断用），超长文本直接跳过逐字符比较避免卡顿。
+function inlineCharDiffHtml(oldStr, newStr, maxVisible = Infinity) {
+  if (oldStr === newStr) {
+    const t = escapeHtml(capText(oldStr, maxVisible));
+    return { left: t || ' ', right: t || ' ' };
+  }
+  if (oldStr.length + newStr.length > 3000) {
+    return { left: escapeHtml(capText(oldStr, maxVisible)) || ' ', right: escapeHtml(capText(newStr, maxVisible)) || ' ' };
+  }
+  const parts = Diff.diffChars(oldStr, newStr);
+  let left = '', right = '', leftLen = 0, rightLen = 0, leftDone = false, rightDone = false;
+  for (const p of parts) {
+    if (leftDone && rightDone) break;
+    if (p.added) {
+      if (!rightDone) rightDone = appendCapped('right');
+    } else if (p.removed) {
+      if (!leftDone) leftDone = appendCapped('left');
+    } else {
+      if (!leftDone) leftDone = appendCapped('left');
+      if (!rightDone) rightDone = appendCapped('right');
+    }
+    function appendCapped(side) {
+      const isLeft = side === 'left';
+      const len = isLeft ? leftLen : rightLen;
+      const remain = maxVisible - len;
+      if (remain <= 0) { if (isLeft) left += '…'; else right += '…'; return true; }
+      const chunk = p.value.slice(0, remain);
+      const html = escapeHtml(chunk);
+      const wrapped = p.added ? `<mark class="diff-inline-add">${html}</mark>`
+        : p.removed ? `<mark class="diff-inline-del">${html}</mark>` : html;
+      if (isLeft) left += wrapped; else right += wrapped;
+      const newLen = len + p.value.length;
+      if (isLeft) leftLen = newLen; else rightLen = newLen;
+      if (newLen >= maxVisible) { if (isLeft) left += '…'; else right += '…'; return true; }
+      return false;
+    }
+  }
+  return { left: left || ' ', right: right || ' ' };
+}
+
+function capText(s, maxVisible) {
+  if (!isFinite(maxVisible) || s.length <= maxVisible) return s;
+  return s.slice(0, maxVisible) + '…';
 }
 
 function renderClDiff(aCl, bCl) {
@@ -2359,50 +2500,117 @@ function renderClDiff(aCl, bCl) {
   const am = byPage(aCl), bm = byPage(bCl);
   const pages = [...new Set([...Object.keys(am), ...Object.keys(bm)])].sort((x,y)=>+x-+y);
 
-  let added=0, removed=0;
+  let added=0, removed=0, changed=0;
   let html = '';
   for (const p of pages) {
     const A = am[p]||[], B = bm[p]||[];
     // 块级差异：用 (type+文本摘要) 作为对齐键，跑 LCS（diffArrays）
     const keyOf = (b) => {
       const t = b.type==='text'&&b.text_level ? `text_L${b.text_level}` : (b.type||'text');
-      const raw = b.text || stripHtml(b.table_body||b.html||'') || (b.list_items||[]).join(' ') || '';
+      const raw = blockRawText(b);
       return `${t}::${normalizeSearchText(raw).slice(0,60)}`;
     };
     const changes = Diff.diffArrays(A.map(keyOf), B.map(keyOf));
-    // 把双面板行序列对齐出来：left 取 removed/unchanged，right 取 added/unchanged
-    const leftRows = [], rightRows = [];
-    let ai = 0, bi = 0;
-    for (const c of changes) {
-      const n = c.value.length;
-      if (c.removed) {
-        for (let k=0;k<n;k++) leftRows.push({ block: A[ai+k], cls: 'removed' });
-        ai += n; removed += n;
-      } else if (c.added) {
-        for (let k=0;k<n;k++) rightRows.push({ block: B[bi+k], cls: 'added' });
-        bi += n; added += n;
-      } else {
-        for (let k=0;k<n;k++) {
-          leftRows.push({ block: A[ai+k], cls: 'unchanged' });
-          rightRows.push({ block: B[bi+k], cls: 'unchanged' });
-        }
-        ai += n; bi += n;
+    // 每个逻辑行输出为一个统一的 row（左右块配一对，配不上的一侧留空），
+    // 而不是左右各自流动的两个列表——避免某侧块内容更长撑高后，后面的行跟着错位。
+    const rows = [];
+    let ai = 0, bi = 0, ci = 0;
+    while (ci < changes.length) {
+      const c = changes[ci];
+      if (!c.added && !c.removed) {
+        const n = c.value.length;
+        for (let k=0;k<n;k++) rows.push({ type: 'unchanged', leftBlock: A[ai+k], rightBlock: B[bi+k] });
+        ai += n; bi += n; ci++;
+        continue;
       }
+      const oldBlocks = [];
+      while (ci < changes.length && changes[ci].removed) { const n = changes[ci].value.length; for (let k=0;k<n;k++) oldBlocks.push(A[ai+k]); ai += n; ci++; }
+      const newBlocks = [];
+      while (ci < changes.length && changes[ci].added) { const n = changes[ci].value.length; for (let k=0;k<n;k++) newBlocks.push(B[bi+k]); bi += n; ci++; }
+      rows.push(...pairChangedBlocks(oldBlocks, newBlocks));
     }
+    removed += rows.filter(r=>r.type==='removed').length;
+    added += rows.filter(r=>r.type==='added').length;
+    changed += rows.filter(r=>r.type==='changed').length;
     html += `<div class="cl-diff-page"><div class="cl-diff-page-head">第 ${+p+1} 页 · 左 ${A.length} 块 / 右 ${B.length} 块</div>
-      <div class="cl-diff-panels">
-        <div class="cl-block-list">${leftRows.map(r=>clBlockHtml(r.block, r.cls)).join('') || '<span class="placeholder">（空）</span>'}</div>
-        <div class="cl-block-list">${rightRows.map(r=>clBlockHtml(r.block, r.cls)).join('') || '<span class="placeholder">（空）</span>'}</div>
-      </div></div>`;
+      <div class="cl-block-list">${rows.map(clRowHtml).join('') || '<span class="placeholder">（空）</span>'}</div></div>`;
   }
-  const summary = `<div class="diff-summary"><span class="del">-${removed} 块</span><span class="add">+${added} 块</span><span class="chg">${pages.length} 页</span></div>`;
+  const summary = `<div class="diff-summary"><span class="del">-${removed} 块</span><span class="add">+${added} 块</span><span class="chg">~${changed} 处改</span><span class="pages">共 ${pages.length} 页</span></div>`;
   $('cl-diff-output').innerHTML = summary + (html || '<span class="placeholder">无差异</span>');
 }
-function clBlockHtml(b, cls) {
+
+function blockRawText(b) {
+  return b.text || stripHtml(b.table_body||b.html||'') || (b.list_items||[]).join(' ') || '';
+}
+
+const CL_BLOCK_DISPLAY_CAP = 80;
+
+// 紧邻的删除块 / 新增块之间，按文本相似度贪心配对成"改动"块，输出统一的 row 列表
+// （配不上的一侧留空）；与 pairChangedLines 是同一套配对逻辑，只是配对对象从
+// "行文本"换成"内容块的文本"。
+function pairChangedBlocks(oldBlocks, newBlocks) {
+  const candidates = [];
+  for (let oi = 0; oi < oldBlocks.length; oi++) {
+    for (let ni = 0; ni < newBlocks.length; ni++) {
+      const sim = textSimilarity(blockRawText(oldBlocks[oi]), blockRawText(newBlocks[ni]));
+      if (sim >= DIFF_SIM_THRESHOLD) candidates.push({ oi, ni, sim });
+    }
+  }
+  candidates.sort((a, b) => b.sim - a.sim);
+  const matched = new Map();
+  const usedNew = new Set();
+  for (const cand of candidates) {
+    if (matched.has(cand.oi) || usedNew.has(cand.ni)) continue;
+    matched.set(cand.oi, cand.ni);
+    usedNew.add(cand.ni);
+  }
+  const rows = [];
+  for (let oi = 0; oi < oldBlocks.length; oi++) {
+    if (matched.has(oi)) {
+      const ni = matched.get(oi);
+      const diff = inlineCharDiffHtml(blockRawText(oldBlocks[oi]), blockRawText(newBlocks[ni]), CL_BLOCK_DISPLAY_CAP);
+      rows.push({ type: 'changed', leftBlock: oldBlocks[oi], rightBlock: newBlocks[ni], leftDiffHtml: diff.left, rightDiffHtml: diff.right });
+    } else {
+      rows.push({ type: 'removed', leftBlock: oldBlocks[oi], rightBlock: null });
+    }
+  }
+  for (let ni = 0; ni < newBlocks.length; ni++) {
+    if (!usedNew.has(ni)) rows.push({ type: 'added', leftBlock: null, rightBlock: newBlocks[ni] });
+  }
+  return rows;
+}
+
+// 同一逻辑行的左右两个块放进同一个 .cl-row（grid 两列），保证左右等高对齐
+function clRowHtml(row) {
+  let left, right;
+  if (row.type === 'unchanged') {
+    left = clBlockHtml(row.leftBlock, 'unchanged');
+    right = clBlockHtml(row.rightBlock, 'unchanged');
+  } else if (row.type === 'removed') {
+    left = clBlockHtml(row.leftBlock, 'removed');
+    right = '<div class="cl-block empty"> </div>';
+  } else if (row.type === 'added') {
+    left = '<div class="cl-block empty"> </div>';
+    right = clBlockHtml(row.rightBlock, 'added');
+  } else {
+    left = clBlockHtml(row.leftBlock, 'changed', row.leftDiffHtml);
+    right = clBlockHtml(row.rightBlock, 'changed', row.rightDiffHtml);
+  }
+  return `<div class="cl-row">${left}${right}</div>`;
+}
+
+function clBlockHtml(b, cls, diffHtml) {
   const t = b.type||'text';
   const label = t==='text'&&b.text_level?`text(L${b.text_level})`:t;
-  const txt = (b.text||b.table_body||'').slice(0,80);
-  return `<div class="cl-block ${cls}"><span class="cl-type">${label}</span>${escapeHtml(txt)}${txt.length>=80?'…':''}</div>`;
+  let body;
+  if (cls === 'changed' && diffHtml != null) {
+    body = diffHtml;
+  } else {
+    const full = b.text||b.table_body||'';
+    const txt = full.slice(0, CL_BLOCK_DISPLAY_CAP);
+    body = escapeHtml(txt) + (full.length > CL_BLOCK_DISPLAY_CAP ? '…' : '');
+  }
+  return `<div class="cl-block ${cls}"><span class="cl-type">${label}</span>${body}</div>`;
 }
 
 function renderStats(a, b, times) {

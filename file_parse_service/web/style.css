@@ -1564,10 +1564,8 @@ select.invalid {
   font-weight: 700;
 }
 
-.diff-panels {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+.diff-summary .pages {
+  color: var(--muted);
 }
 
 .diff-panel,
@@ -1576,6 +1574,19 @@ select.invalid {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: #fff;
+}
+
+/* 左右两侧同放一个 grid row，保证同一逻辑行左右等高——
+   避免一侧文本换行撑高后，后面所有行相对另一侧错位 */
+.diff-row,
+.cl-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.diff-row > *:first-child,
+.cl-row > *:first-child {
+  border-right: 1px solid var(--line);
 }
 
 .diff-panel-header,
@@ -1623,14 +1634,30 @@ select.invalid {
   color: #475569;
 }
 
+.diff-line.changed {
+  background: var(--amber-soft);
+  color: #7c4a03;
+}
+
 .diff-line.empty {
   background: #fbfcfd;
   color: #cbd5e1;
 }
 
-.cl-diff-panels {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+/* 行内/块内字符级高亮：在整行"改动"底色之上，精确标出具体哪几个字符不一样 */
+mark.diff-inline-add {
+  background: #86efac;
+  color: #14532d;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+mark.diff-inline-del {
+  background: #fda4af;
+  color: #881337;
+  text-decoration: line-through;
+  border-radius: 2px;
+  padding: 0 1px;
 }
 
 .cl-block-list {
@@ -1654,6 +1681,11 @@ select.invalid {
 
 .cl-block.changed {
   background: var(--amber-soft);
+}
+
+.cl-block.empty {
+  background: #fbfcfd;
+  color: #cbd5e1;
 }
 
 .cl-block .cl-type {
@@ -1941,10 +1973,19 @@ select.invalid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .workspace,
-  .diff-panels,
-  .cl-diff-panels {
+  .workspace {
     grid-template-columns: 1fr;
+  }
+
+  .diff-row,
+  .cl-row {
+    grid-template-columns: 1fr;
+  }
+
+  .diff-row > *:first-child,
+  .cl-row > *:first-child {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
   }
 
   .pane-toolbar {
