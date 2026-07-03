@@ -1,5 +1,5 @@
 # Unlimited-OCR + SGLang —— Ubuntu 原生部署，4090 (24GB) 配置
-# 用法：cd sglang_docker && docker compose -f docker-compose.ubuntu.yml up -d --build
+# 用法：cd sglang_docker && docker compose -f docker-compose.ubuntu.yml -p sglang up -d --build
 
 services:
   model-downloader:

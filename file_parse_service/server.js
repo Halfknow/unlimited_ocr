@@ -100,7 +100,7 @@ function sourceFileRef(name) {
     name: safe,
     abs,
     rel: `tests/${safe}`,
-    url: `/api/tests/${encodeURIComponent(safe)}`,
+    url: `api/tests/${encodeURIComponent(safe)}`,
   };
 }
 

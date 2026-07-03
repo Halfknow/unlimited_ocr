@@ -35,7 +35,7 @@ let lastLocateDebug = null;     // 引擎最近一次的调试中间态 {kind, r
 
 // ============ 初始化 ============
 window.addEventListener('DOMContentLoaded', () => {
-  if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';
+  if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
   refreshHealth(); setInterval(refreshHealth, 15000);
   loadSnapshots();
   bindUpload(); bindBackendTabs(); bindDataTabs(); bindPdfNav();
@@ -64,7 +64,7 @@ window.addEventListener('DOMContentLoaded', () => {
 // ============ 健康检查 ============
 async function refreshHealth() {
   try {
-    const d = await (await fetch('/api/health')).json();
+    const d = await (await fetch('api/health')).json();
     applyHealthStatus('uocr', 'status-uocr', 'UOCR', d.uocr);
     applyHealthStatus('mineru', 'status-mineru', 'MinerU', d.mineru);
   } catch {
@@ -333,7 +333,7 @@ async function parseOne(backend, file, signal, pageConfig) {
   fd.append('return_images', 'true');
   fd.append('return_model_output', 'true');
   const t0 = performance.now();
-  const r = await fetch(`/api/parse?backend=${backend}`, { method: 'POST', body: fd, signal });
+  const r = await fetch(`api/parse?backend=${backend}`, { method: 'POST', body: fd, signal });
   if (!r.ok) {
     const err = await r.json().catch(() => ({ detail: r.statusText }));
     throw new Error(errorText(err.detail || err.error || `HTTP ${r.status}`));
@@ -1077,7 +1077,11 @@ function loadImagePreviewFromUrl(url, name) {
 }
 
 function loadSourcePreviewFromRef(file) {
+  // 兼容历史快照：早期版本把 source_url 存成了 /api/tests/... 绝对根路径，
+  // 部署在子路径（如 nginx /uocr/ 反代）下会解析到域名根而 404，这里统一去掉开头的
+  // 斜杠，让它按相对路径基于当前页面 <base> 解析，不管新旧数据、部署在哪个前缀都一样能用。
   const sourceUrl = file && (file.source_url || sourcePathToUrl(file.source_path));
+  const relativeSourceUrl = sourceUrl ? sourceUrl.replace(/^\/+/, '') : sourceUrl;
   const name = file && file.file_name;
   const kind = file && (file.kind || getFileKind({ name, type: '' }));
   if (!sourceUrl) {
@@ -1086,8 +1090,8 @@ function loadSourcePreviewFromRef(file) {
     $('pdf-page-info').textContent = '无预览';
     return;
   }
-  if (kind === 'pdf') loadPdfPreviewFromUrl(sourceUrl, name);
-  else if (kind === 'image') loadImagePreviewFromUrl(sourceUrl, name);
+  if (kind === 'pdf') loadPdfPreviewFromUrl(relativeSourceUrl, name);
+  else if (kind === 'image') loadImagePreviewFromUrl(relativeSourceUrl, name);
   else {
     clearPdfPreview();
     $('pdf-viewer').innerHTML = '<span class="placeholder">该文件类型暂不支持原文预览</span>';
@@ -1098,7 +1102,7 @@ function loadSourcePreviewFromRef(file) {
 function sourcePathToUrl(sourcePath) {
   if (!sourcePath) return '';
   const name = String(sourcePath).split(/[\\/]/).pop();
-  return name ? `/api/tests/${encodeURIComponent(name)}` : '';
+  return name ? `api/tests/${encodeURIComponent(name)}` : '';
 }
 
 function bindPdfNav() {
@@ -2657,7 +2661,7 @@ function bindBatch() {
 }
 async function loadBatchList() {
   try {
-    const list = await (await fetch('/api/testfiles')).json();
+    const list = await (await fetch('api/testfiles')).json();
     const tbody = $('batch-tbody');
     if (!list.length) { tbody.innerHTML = '<tr><td colspan="4" class="placeholder">test_files/ 目录为空，请放入测试 PDF</td></tr>'; $('batch-summary').textContent=''; return; }
     tbody.innerHTML = list.map((f, rowIndex) => {
@@ -2706,7 +2710,7 @@ function formatMetricText(metric) {
 async function runConcurrentTest() {
   const pageConfig = validatePageRange();
   if (!pageConfig.ok) { toast(pageConfig.message, 'error'); return; }
-  const list = await (await fetch('/api/testfiles')).json();
+  const list = await (await fetch('api/testfiles')).json();
   if (!list.length) { toast('test_files 为空', 'error'); return; }
   const backendMode = $('concurrency-backend').value;
   const backends = backendMode === 'both' ? ['uocr', 'mineru'] : [backendMode];
@@ -2792,7 +2796,7 @@ async function prepareConcurrentSources(list, pageConfig, signal) {
   const sources = [];
   for (const f of list) {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    const resp = await fetch('/api/testfile/' + encodeURIComponent(f.name), { signal });
+    const resp = await fetch('api/testfile/' + encodeURIComponent(f.name), { signal });
     if (!resp.ok) throw new Error(`读取测试文件失败: ${f.name} HTTP ${resp.status}`);
     const mime = resp.headers.get('Content-Type') || 'application/octet-stream';
     const kind = getFileKind(f);
@@ -2821,7 +2825,7 @@ async function parseConcurrentJob(job, pageConfig, signal) {
     fd.append('parse_method', 'auto');
   }
   const t0 = performance.now();
-  const r = await fetch(`/api/parse?backend=${job.backend}`, { method:'POST', body: fd, signal });
+  const r = await fetch(`api/parse?backend=${job.backend}`, { method:'POST', body: fd, signal });
   if (!r.ok) {
     const err = await r.json().catch(() => ({ error: 'HTTP ' + r.status }));
     throw new Error(errorText(err));
@@ -2852,7 +2856,7 @@ function appendConcurrencyRow(row) {
 async function runBatch() {
   const pageConfig = validatePageRange();
   if (!pageConfig.ok) { toast(pageConfig.message, 'error'); return; }
-  const list = await (await fetch('/api/testfiles')).json();
+  const list = await (await fetch('api/testfiles')).json();
   if (!list.length) { toast('test_files 为空', 'error'); return; }
   // 每次批量解析前清空旧结果并重建表格，避免多次批量之间状态残留/列表错位重叠。
   // （batchResults 累积 + 表格行未重建时，若 test_files 列表变化会导致 cell id 与行错位）
@@ -2892,7 +2896,7 @@ async function runBatch() {
     let sourceMime = 'application/octet-stream';
     const sourceKind = getFileKind(f);
     try {
-      const fileResp = await fetch('/api/testfile/' + encodeURIComponent(f.name), { signal: controller.signal });
+      const fileResp = await fetch('api/testfile/' + encodeURIComponent(f.name), { signal: controller.signal });
       if (!fileResp.ok) throw new Error('读取测试文件失败: HTTP ' + fileResp.status);
       sourceMime = fileResp.headers.get('Content-Type') || sourceMime;
       sourceBlob = new Blob([await fileResp.arrayBuffer()], { type: sourceMime });
@@ -2931,7 +2935,7 @@ async function runBatch() {
           fd.append('parse_method', 'auto');
         }
         const t0 = performance.now();
-        const r = await fetch(`/api/parse?backend=${b}`, { method:'POST', body: fd, signal: controller.signal });
+        const r = await fetch(`api/parse?backend=${b}`, { method:'POST', body: fd, signal: controller.signal });
         if (!r.ok) {
           const err = await r.json().catch(() => ({ error: 'HTTP ' + r.status }));
           throw new Error(errorText(err));
@@ -3131,7 +3135,7 @@ function collectResultSnapshotMap(sourceMap, sourceTimeMap) {
 }
 
 async function saveSourceBlobToTests(name, blob, contentType = '') {
-  const resp = await fetch('/api/tests/' + encodeURIComponent(name), {
+  const resp = await fetch('api/tests/' + encodeURIComponent(name), {
     method: 'POST',
     headers: { 'Content-Type': contentType || 'application/octet-stream' },
     body: blob,
@@ -3143,7 +3147,7 @@ async function saveSourceBlobToTests(name, blob, contentType = '') {
 
 async function saveRunSnapshotPayload(payload, silent) {
   try {
-    const d = await (await fetch('/api/snapshots', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) })).json();
+    const d = await (await fetch('api/snapshots', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) })).json();
     if (d.ok) {
       loadSnapshots();
       return true;
@@ -3158,7 +3162,7 @@ async function saveRunSnapshotPayload(payload, silent) {
 
 async function loadSnapshots() {
   try {
-    const list = await (await fetch('/api/snapshots')).json();
+    const list = await (await fetch('api/snapshots')).json();
     renderHistory(list);
   } catch { $('history-list').innerHTML = '<span class="placeholder">加载失败</span>'; }
 }
@@ -3221,7 +3225,7 @@ function renderHistory(list) {
   box.querySelectorAll('.hi-del').forEach(d => d.addEventListener('click', async e => {
     e.stopPropagation(); const id = e.target.dataset.id;
     if (!confirm('删除该运行快照？')) return;
-    await fetch('/api/snapshots/'+id, { method:'DELETE' }); loadSnapshots(); toast('已删除','success');
+    await fetch('api/snapshots/'+id, { method:'DELETE' }); loadSnapshots(); toast('已删除','success');
   }));
 }
 
@@ -3289,7 +3293,7 @@ async function viewSnapshot(id, fileIndex = 0, backend = null) {
   if (backend === null && viewKey === currentViewedKey) return;
   currentViewedKey = viewKey;
   try {
-    const snap = await (await fetch('/api/snapshots/'+id)).json();
+    const snap = await (await fetch('api/snapshots/'+id)).json();
     if (snap.schema === 'run_snapshot_v2' || Array.isArray(snap.files)) {
       const file = snap.files[fileIndex] || snap.files[0];
       const available = Object.keys(file.results || {}).filter(b => file.results[b] && file.results[b].data);
