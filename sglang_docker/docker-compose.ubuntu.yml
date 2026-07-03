@@ -1,0 +1,61 @@
+# Unlimited-OCR + SGLang —— Ubuntu 原生部署，4090 (24GB) 配置
+# 用法：cd sglang_docker && docker compose -f docker-compose.ubuntu.yml up -d --build
+
+services:
+  model-downloader:
+    image: python:3.11-slim
+    container_name: unlimited-ocr-model-downloader
+    volumes:
+      - /opt/uocr-models/Unlimited-OCR:/opt/Unlimited-OCR
+    command: >
+      sh -c "[ -f /opt/Unlimited-OCR/config.json ] ||
+      (pip install --no-cache-dir modelscope &&
+      modelscope download --model PaddlePaddle/Unlimited-OCR --local_dir /opt/Unlimited-OCR)"
+
+  sglang:
+    build:
+      context: ..
+      dockerfile: sglang_docker/Dockerfile
+    image: unlimited-ocr-sglang:latest
+    container_name: unlimited-ocr-sglang
+    depends_on:
+      model-downloader:
+        condition: service_completed_successfully
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    runtime: nvidia
+
+    ports:
+      - "10000:10000"
+
+    shm_size: "16gb"
+
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - CUDA_VISIBLE_DEVICES=1
+      - HF_HUB_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
+
+    volumes:
+      - /opt/uocr-models/Unlimited-OCR:/opt/Unlimited-OCR:ro
+    command: >
+      --model /opt/Unlimited-OCR
+      --mem-fraction-static 0.85
+      --context-length 32768
+      --cpu-offload-gb 0
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:10000/health', timeout=5).status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 300s
+      retries: 3
