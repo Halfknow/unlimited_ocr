@@ -1,0 +1,86 @@
+- generic [ref=e2]:
+  - banner [ref=e3]:
+    - generic [ref=e4]:
+      - generic [ref=e5]: OCR
+      - generic [ref=e6]:
+        - heading "文档解析效果对比台" [level=1] [ref=e7]
+        - paragraph [ref=e8]: Unlimited-OCR 与 MinerU Pipeline 的解析结果核验
+    - generic "服务状态" [ref=e9]:
+      - generic [ref=e10]: "UOCR: 检测中..."
+      - generic [ref=e11]: "MinerU: 检测中..."
+    - generic [ref=e12]:
+      - button "解析" [disabled] [ref=e13]
+      - button "对比" [disabled] [ref=e14]
+      - button "批量" [ref=e15] [cursor=pointer]
+      - button "历史" [ref=e16] [cursor=pointer]
+  - complementary [ref=e17]:
+    - generic [ref=e18]:
+      - generic [ref=e19]:
+        - heading "输入文件" [level=2] [ref=e20]
+        - generic [ref=e21]: 单文件
+      - button "选择或拖入文件 PDF / 图片格式" [ref=e22] [cursor=pointer]:
+        - strong [ref=e23]: 选择或拖入文件
+        - generic [ref=e24]: PDF / 图片格式
+      - generic [ref=e25]: 未选择文件
+    - generic [ref=e26]:
+      - generic [ref=e27]:
+        - heading "解析设置" [level=2] [ref=e28]
+        - generic [ref=e29]: Pipeline
+      - generic [ref=e30]:
+        - generic [ref=e31]: 后端模式
+        - combobox "后端模式" [ref=e32]:
+          - option "双后端顺序：UOCR → MinerU" [selected]
+          - option "仅 Unlimited-OCR"
+          - option "仅 MinerU Pipeline"
+      - generic [ref=e33]:
+        - generic [ref=e34]:
+          - generic [ref=e35]: 起始页
+          - spinbutton "起始页" [ref=e36]: "0"
+        - generic [ref=e37]:
+          - generic [ref=e38]: 结束页
+          - spinbutton "结束页" [ref=e39]
+      - generic "解析流程" [ref=e40]:
+        - generic [ref=e41]:
+          - generic [ref=e42]: "1"
+          - strong [ref=e43]: Unlimited-OCR
+        - generic [ref=e45]:
+          - generic [ref=e46]: "2"
+          - strong [ref=e47]: MinerU Pipeline
+  - main [ref=e48]:
+    - region "结果概览" [ref=e49]:
+      - generic [ref=e50]:
+        - generic [ref=e51]: 解析链路
+        - strong [ref=e52]: UOCR → MinerU
+      - generic [ref=e53]:
+        - generic [ref=e54]: MinerU 后端
+        - strong [ref=e55]: pipeline
+      - generic [ref=e56]:
+        - generic [ref=e57]: 结果视图
+        - strong [ref=e58]: MD / List / JSON
+      - generic [ref=e59]:
+        - generic [ref=e60]: 对比方式
+        - strong [ref=e61]: Diff + 统计
+    - generic [ref=e62]:
+      - generic [ref=e63]:
+        - generic [ref=e64]:
+          - generic [ref=e65]:
+            - button "Unlimited-OCR" [ref=e66] [cursor=pointer]: Unlimited-OCR
+            - button "MinerU" [ref=e67] [cursor=pointer]: MinerU
+          - generic [ref=e68]:
+            - button "Markdown" [ref=e69] [cursor=pointer]
+            - button "Content List" [ref=e70] [cursor=pointer]
+            - button "原始 JSON" [ref=e71] [cursor=pointer]
+        - generic [ref=e73]:
+          - generic [ref=e74]:
+            - generic [ref=e75]: 内容块定位
+            - button "复制" [ref=e76] [cursor=pointer]
+          - article [ref=e77]:
+            - paragraph [ref=e78]: 解析结果将在此显示
+      - generic [ref=e79]:
+        - generic [ref=e80]:
+          - generic [ref=e81]: PDF 原文
+          - generic [ref=e82]:
+            - button "‹" [ref=e83] [cursor=pointer]
+            - generic [ref=e84]: 未加载
+            - button "›" [ref=e85] [cursor=pointer]
+        - generic [ref=e87]: 上传 PDF 后显示原文档

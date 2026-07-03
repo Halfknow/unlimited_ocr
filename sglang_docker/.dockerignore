@@ -1,0 +1,15 @@
+# 构建上下文 = unlimited_ocr 根目录
+# 忽略无关内容，减小上下文体积、加速构建
+**/.git
+**/.github
+**/outputs/
+**/log/
+**/*.log
+**/__pycache__/
+**/*.pyc
+**/.venv/
+**/venv/
+
+# 保留构建必需：
+#   repo/wheel/sglang-*.whl
+#   repo/infer.py

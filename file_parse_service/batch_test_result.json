@@ -1,0 +1,22 @@
+{
+  "ts": "2026-06-28 16:44:57",
+  "total_seconds": 97.2,
+  "rows": [
+    {
+      "file": "Zaremba2015_RNN_Regularization.pdf",
+      "size_kb": 115,
+      "uocr": {
+        "status": "ok",
+        "time": 97.2,
+        "pages": 7,
+        "avg_page": 13.89,
+        "blocks": 87,
+        "title": 0,
+        "text": 75,
+        "image": 0,
+        "table": 3,
+        "md_chars": 18446
+      }
+    }
+  ]
+}

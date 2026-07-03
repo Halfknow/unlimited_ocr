@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>文档解析效果对比台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%2317202a'/%3E%3Ctext x='32' y='39' font-size='19' text-anchor='middle' fill='white' font-family='Arial,sans-serif' font-weight='700'%3EOCR%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/style.css?v=copyfix2" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark">OCR</span>
+        <div class="brand-copy">
+          <h1>文档解析效果对比台</h1>
+          <p>Unlimited-OCR 与 MinerU Pipeline 的解析结果核验</p>
+        </div>
+      </div>
+
+      <div class="status-bar" aria-label="服务状态">
+        <span class="status" id="status-uocr">UOCR: 检测中...</span>
+        <span class="status" id="status-mineru">MinerU: 检测中...</span>
+      </div>
+
+      <div class="toolbar">
+        <button id="compare-btn" class="ghost-button" type="button" disabled>对比</button>
+      </div>
+    </header>
+
+    <aside class="sidebar">
+      <section class="side-section upload-section">
+        <div class="section-head">
+          <h2>输入文件</h2>
+          <span class="counter">单文件</span>
+        </div>
+        <div id="dropzone" class="dropzone-mini" role="button" tabindex="0">
+          <strong>选择或拖入文件</strong>
+          <span>PDF / 图片格式</span>
+          <input type="file" id="file-input" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tiff" hidden />
+        </div>
+        <div id="file-name-display" class="file-name-display">未选择文件</div>
+      </section>
+
+      <section class="side-section actions-section">
+        <div class="section-head">
+          <h2>操作</h2>
+          <span class="counter">单/批量</span>
+        </div>
+        <div class="action-row">
+          <button id="parse-btn" class="primary-button" type="button" disabled>解析</button>
+          <button id="batch-btn" class="ghost-button" type="button">批量</button>
+          <button id="cancel-btn" class="ghost-button danger-button" type="button" disabled>取消</button>
+        </div>
+      </section>
+
+      <section class="side-section settings-section">
+        <div class="section-head">
+          <h2>解析设置</h2>
+          <span class="counter">Pipeline</span>
+        </div>
+
+        <label class="field">
+          <span>后端模式</span>
+          <select id="backend-mode">
+            <option value="both" selected>双后端顺序：UOCR → MinerU</option>
+            <option value="uocr">仅 Unlimited-OCR</option>
+            <option value="mineru">仅 MinerU Pipeline</option>
+          </select>
+        </label>
+
+        <div class="field-row">
+          <label class="field">
+            <span>起始页</span>
+            <input type="number" id="start-page" class="num-input" min="0" value="0" />
+          </label>
+          <label class="field">
+            <span>结束页</span>
+            <input type="number" id="end-page" class="num-input" min="0" placeholder="默认全部" />
+          </label>
+          <label class="field">
+            <span>定位坐标</span>
+            <select id="bbox-mode">
+              <option value="auto" selected>自动识别</option>
+              <option value="thousand">0-1000 归一化</option>
+              <option value="page">PDF 页面坐标</option>
+              <option value="unit">0-1 归一化</option>
+              <option value="pixel">按预览像素</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="flow-card" aria-label="解析流程">
+          <div class="flow-step idle" id="phase-uocr">
+            <span>1</span>
+            <strong>Unlimited-OCR</strong>
+          </div>
+          <div class="flow-line"></div>
+          <div class="flow-step idle" id="phase-mineru">
+            <span>2</span>
+            <strong>MinerU Pipeline</strong>
+          </div>
+        </div>
+      </section>
+
+      <section id="history-panel" class="side-section history-panel">
+        <div class="history-head">
+          <h3>历史快照 <span id="snap-count" class="counter"></span></h3>
+          <button id="refresh-snap-btn" class="mini-button" type="button">刷新</button>
+        </div>
+        <div id="history-list" class="history-list">
+          <span class="placeholder">暂无快照</span>
+        </div>
+        <div class="history-actions">
+          <button id="save-snap-btn" class="mini-button" type="button" disabled>手动保存</button>
+        </div>
+      </section>
+    </aside>
+
+    <main class="main-panel">
+      <section class="summary-grid" aria-label="结果概览">
+        <div class="metric">
+          <span>当前文件</span>
+          <strong id="metric-file">未选择</strong>
+        </div>
+        <div class="metric">
+          <span>当前结果</span>
+          <strong id="metric-result">等待解析</strong>
+        </div>
+        <div class="metric">
+          <span>可定位块</span>
+          <strong id="metric-loc">0 / 0</strong>
+        </div>
+      </section>
+
+      <section class="workspace">
+        <section class="pane pane-left">
+          <div class="pane-tabs">
+            <div class="backend-tabs" id="backend-tabs">
+              <button class="btab active" data-backend="uocr" type="button">Unlimited-OCR <span id="uocr-time" class="time-tag"></span></button>
+              <button class="btab" data-backend="mineru" type="button">MinerU <span id="mineru-time" class="time-tag"></span></button>
+            </div>
+            <div class="data-tabs" id="data-tabs">
+              <button class="dtab active" data-data="md" type="button">Markdown</button>
+              <button class="dtab" data-data="cl" type="button">Content List</button>
+              <button class="dtab" data-data="json" type="button">原始 JSON</button>
+              <button id="copy-current" class="mini-button copy-button" type="button" title="复制当前视图内容">复制</button>
+            </div>
+          </div>
+          <div class="pane-body">
+            <div id="view-md" class="view active">
+              <div class="pane-toolbar">
+                <div class="md-toolbar-left">
+                  <span id="locator-hint" class="hint">内容块定位</span>
+                  <span id="search-count" class="search-count">未搜索</span>
+                  <select id="locate-engine" class="locate-engine-select" title="文字级定位引擎：切换对比不同算法的绿框位置">
+                    <option value="textlayer" selected>PDF文本层</option>
+                    <option value="ccl">连通域</option>
+                    <option value="ink">改进墨迹</option>
+                  </select>
+                  <label class="locate-debug-label" title="开启后可视化连通域/墨迹引擎的中间态（紫色=字符连通域，橙色=墨迹行带），便于排查定位">
+                    <input type="checkbox" id="locate-debug" /> 调试
+                  </label>
+                </div>
+                <form id="result-search-form" class="result-search" role="search">
+                  <input id="result-search-input" type="search" placeholder="搜索 content_list" autocomplete="off" />
+                  <button id="result-search-prev" class="mini-button icon-button" type="button" title="上一处">↑</button>
+                  <button id="result-search-next" class="mini-button icon-button" type="button" title="下一处">↓</button>
+                </form>
+              </div>
+              <article id="md-output" class="md-output">
+                <p class="placeholder">解析结果将在此显示</p>
+              </article>
+            </div>
+            <div id="view-cl" class="view">
+              <pre id="cl-output" class="json-output"><span class="placeholder">等待解析结果</span></pre>
+            </div>
+            <div id="view-json" class="view">
+              <pre id="json-output" class="json-output"><span class="placeholder">等待解析结果</span></pre>
+            </div>
+          </div>
+        </section>
+
+        <section class="pane pane-right">
+          <div class="pane-tabs pdf-tabs">
+            <span id="preview-title" class="pane-title">原文预览</span>
+            <div class="pdf-nav">
+              <button id="pdf-prev" class="mini-button" type="button" disabled>‹</button>
+              <span id="pdf-page-info" class="pdf-info">未加载</span>
+              <button id="pdf-next" class="mini-button" type="button" disabled>›</button>
+            </div>
+          </div>
+          <div id="pdf-viewer" class="pdf-viewer">
+            <span class="placeholder">上传 PDF 后显示原文档</span>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <div id="compare-modal" class="modal hidden">
+    <div class="modal-box modal-wide">
+      <div class="modal-head">
+        <div>
+          <span class="detail-kicker">Unlimited-OCR vs MinerU Pipeline</span>
+          <h2>解析效果对比</h2>
+        </div>
+        <button class="modal-close ghost-button" data-close="compare-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="mtab active" data-mtab="md-diff" type="button">Markdown Diff</button>
+        <button class="mtab" data-mtab="cl-diff" type="button">Content List Diff</button>
+        <button class="mtab" data-mtab="stats" type="button">统计对比</button>
+      </div>
+      <div class="modal-body">
+        <div id="mtab-md-diff" class="mtab-pane active"><div id="md-diff-output" class="diff-output"></div></div>
+        <div id="mtab-cl-diff" class="mtab-pane"><div id="cl-diff-output" class="cl-diff-output"></div></div>
+        <div id="mtab-stats" class="mtab-pane"><div id="stats-output" class="stats-output"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="batch-modal" class="modal hidden">
+    <div class="modal-box modal-wide">
+      <div class="modal-head">
+        <div>
+          <span class="detail-kicker">test_files/</span>
+          <h2>批量解析</h2>
+        </div>
+        <button class="modal-close ghost-button" data-close="batch-modal" type="button">关闭</button>
+      </div>
+      <div class="modal-body batch-body">
+        <div class="batch-toolbar">
+          <button id="batch-run" class="primary-button" type="button">开始批量顺序解析</button>
+          <button id="concurrency-run" class="ghost-button" type="button">开始并发测试</button>
+          <button id="batch-refresh" class="ghost-button" type="button">刷新列表</button>
+          <span id="batch-summary" class="batch-summary"></span>
+        </div>
+        <div class="concurrency-panel" aria-label="并发测试">
+          <label>
+            <span>测试后端</span>
+            <select id="concurrency-backend">
+              <option value="uocr">Unlimited-OCR</option>
+              <option value="mineru">MinerU Pipeline</option>
+              <option value="both">双后端</option>
+            </select>
+          </label>
+          <label>
+            <span>并发数</span>
+            <input id="concurrency-level" type="number" min="1" max="8" value="2" />
+          </label>
+          <label>
+            <span>轮次</span>
+            <input id="concurrency-rounds" type="number" min="1" max="10" value="1" />
+          </label>
+          <div id="concurrency-summary" class="concurrency-summary">等待测试</div>
+          <div id="concurrency-results" class="concurrency-results"></div>
+        </div>
+        <div class="batch-table-wrap">
+          <table class="batch-table">
+            <thead>
+              <tr><th>文件名</th><th>Unlimited-OCR</th><th>MinerU Pipeline</th><th>操作</th></tr>
+            </thead>
+            <tbody id="batch-tbody"><tr><td colspan="4" class="placeholder">加载中...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/vendor/diff.min.js"></script>
+  <script src="/vendor/pdf.min.js"></script>
+  <script src="/app.js?v=copyfix2"></script>
+</body>
+</html>

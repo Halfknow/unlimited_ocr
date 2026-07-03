@@ -1,0 +1,90 @@
+# =============================================================================
+# Unlimited-OCR + SGLang 服务编排
+#
+# 作用：一键拉起一个 GPU 直通的 sglang 服务，对外暴露 OpenAI 兼容接口
+#       http://127.0.0.1:10000/v1/chat/completions
+#
+# 构建上下文说明：
+#   Dockerfile 需要 COPY 仓库的 wheel/ 与 infer.py，故 build.context 指向 ../repo。
+#   dockerfile 用本目录（sglang_docker/）下的 Dockerfile。
+#
+# 模型加载策略（二选一，见下方 MODEL_SOURCE 注释）：
+#   - hf      : 启动时从 HuggingFace 拉取 baidu/Unlimited-OCR（首次 ~6GB，走镜像加速）
+#   - local   : 挂载本地预下载的模型目录，秒启动，不依赖外网
+# =============================================================================
+#
+# 常用命令：
+#   构建并启动：docker compose up -d --build
+#   看启动日志：docker compose logs -f
+#   健康检查：      curl http://127.0.0.1:10000/health
+#   停止：docker compose down
+#   进容器调试：docker compose exec sglang bash
+#
+# Windows 前置条件：Docker Desktop + WSL2 后端 + NVIDIA 驱动，见 README.md。
+# =============================================================================
+
+services:
+  sglang:
+    # 构建上下文指向 unlimited_ocr 根目录：既能 COPY repo/wheel/、repo/infer.py，
+    # Dockerfile（sglang_docker/Dockerfile）也在上下文内，路径关系最健壮。
+    build:
+      context: ..
+      dockerfile: sglang_docker/Dockerfile
+    image: unlimited-ocr-sglang:latest
+    container_name: unlimited-ocr-sglang
+
+    # ---- GPU 直通（WSL2 后端必需）----
+    # 注意：Windows Docker Desktop + WSL2 下，deploy.resources 的 GPU 声明
+    #       在某些版本会静默失效（容器起来但拿不到 GPU）。实测 --gpus all 有效，
+    #       故这里用 NVIDIA Container Toolkit 的标准 runtime 声明 + device 请求双保险。
+    # 若仍无 GPU，回退方案：放弃 compose，直接用命令
+    #   docker run --gpus all -p 10000:10000 --shm-size 16g unlimited-ocr-sglang
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # 显式指定 NVIDIA runtime（部分 Docker Desktop 版本必须显式声明才生效）
+    runtime: nvidia
+
+    # ---- 端口映射：宿主(Windows/WSL) 可用 127.0.0.1:10000 访问 ----
+    ports:
+      - "10000:10000"
+
+    # ---- 共享内存：sglang worker 间通信需要，默认 64MB 必崩，至少 8g ----
+    shm_size: "16gb"
+
+    # ---- 环境变量（合并 NVIDIA 相关 + 应用配置）----
+    environment:
+      # GPU 透传关键三项（缺一不可）
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      # CUDA_VISIBLE_DEVICES 留空字符串=禁用所有GPU，必须设 all 或不设！
+      - CUDA_VISIBLE_DEVICES=0
+      # 用本地模型，彻底离线，避免 sglang 仍尝试联网校验 HF
+      - HF_HUB_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
+
+    # ---- 模型挂载：本地 ModelScope 下载的模型，只读挂载 ----
+    # 模型已用 modelscope 下载到宿主 D:\...\models\Unlimited-OCR
+    # Docker Desktop(WSL2) 下 Windows 路径用 /<盘符>/ 形式挂载
+    volumes:
+      - /d/open_source_project/2.3_doc_process/models/Unlimited-OCR:/models_local/Unlimited-OCR:ro
+
+    # ---- 启动命令（覆盖 ENTRYPOINT 的参数部分）----
+    # --model 指向容器内挂载的本地模型路径（离线，不访问 HF）
+    command: >
+      --model /models_local/Unlimited-OCR
+
+    # ---- 重启策略 ----
+    restart: unless-stopped
+
+    # ---- 健康检查（与 Dockerfile 一致，compose 层再加一道）----
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:10000/health', timeout=5).status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 300s
+      retries: 3

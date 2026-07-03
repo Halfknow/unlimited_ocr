@@ -1,0 +1,8 @@
+# Unlimited-OCR file_parse service 依赖
+# Python >= 3.10
+fastapi>=0.110.0
+uvicorn>=0.29.0
+requests>=2.31.0
+PyMuPDF>=1.24.0
+Pillow>=10.0.0
+python-multipart>=0.0.9
