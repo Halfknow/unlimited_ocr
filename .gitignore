@@ -1,0 +1,29 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# --- Node ---
+node_modules/
+
+# --- 日志与运行时目录 ---
+*.log
+.pm2/
+.playwright-cli/
+.zcode/
+
+# --- 解析产物 / 下载资源（体积大，可再生，不入库） ---
+# MinerU 解析快照，单个可达数十 MB
+file_parse_service/snapshots/
+# 文本层重建用的中文字体（自行下载；缺失时 text_layer 降级到 PyMuPDF 内置 china-s）
+# 注意只忽略这一个 vendor，file_parse_service/web/vendor 下的 pdf.js 是前端依赖，必须入库
+file_parse_service/vendor/
+
+# --- 本地配置（settings.json 入库，settings.local.json 是各人本地覆盖）---
+.claude/settings.local.json
+
+# --- OS ---
+.DS_Store
+Thumbs.db

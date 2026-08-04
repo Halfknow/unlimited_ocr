@@ -1,8 +1,0 @@
-{
-  "permissions": {
-    "allow": [
-      "Bash(curl -s -o /dev/null -w \"%{http_code}\\\\n\" http://localhost:9009/)",
-      "Bash(pwsh.exe -Command \"Get-NetTCPConnection -LocalPort 9009 -ErrorAction SilentlyContinue\")"
-    ]
-  }
-}
