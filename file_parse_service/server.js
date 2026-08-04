@@ -541,6 +541,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // ---- 代理：重建 PDF 文本层（纯 PDF 加工，透传 UOCR Python 服务） ----
+  if (req.method === 'POST' && pathname === '/api/rebuild_text_layer') {
+    proxyTo(req, res, UOCR_URL, '/rebuild_text_layer', false);
+    return;
+  }
+
   // ---- 健康检查 ----
   if (req.method === 'GET' && pathname === '/api/health') {
     let pending = 2;

@@ -14,6 +14,7 @@ Unlimited-OCR file_parse 服务 —— FastAPI 入口。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -22,11 +23,11 @@ from typing import Annotated, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from . import mineru_schema as schema
-from . import pdf_utils, sglang_client
+from . import pdf_utils, sglang_client, text_layer
 from .parser import content_list_to_markdown, parse_content
 
 logging.basicConfig(
@@ -241,3 +242,52 @@ def _build_middle_json(content_list: list[dict],
         "_backend": "unlimited-ocr",
         "_version_name": schema.SERVICE_VERSION,
     }
+
+
+@app.post("/rebuild_text_layer")
+async def rebuild_text_layer_route(
+    files: Annotated[list[UploadFile], File(description="待重建文本层的 PDF")],
+    middle_json: Annotated[str, Form(description="MinerU middle_json（JSON 字符串）")] = "",
+):
+    """基于 MinerU middle_json 给 PDF 写入不可见文本层（render_mode=3）。
+
+    独立于 /file_parse 的纯 PDF 加工接口，不调用 sglang/MinerU。
+    middle_json 由前端先用 MinerU 解析获得（return_middle_json=true）。
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="未提供 files")
+    if len(files) > 1:
+        raise HTTPException(status_code=400, detail="重建文本层一次仅支持单个 PDF")
+    f = files[0]
+    suffix = Path(f.filename or "").suffix.lstrip(".").lower()
+    if suffix != "pdf":
+        raise HTTPException(
+            status_code=400,
+            detail=f"重建文本层仅支持 PDF，收到 .{suffix}",
+        )
+    if not middle_json or not middle_json.strip():
+        raise HTTPException(status_code=400, detail="未提供 middle_json")
+
+    pdf_bytes = await f.read()
+    # 复用 parse_lock 串行 + 线程池，避免与解析抢 12GB 显存/CPU 资源
+    async with parse_lock:
+        global parse_active_jobs
+        parse_active_jobs += 1
+        try:
+            rebuilt = await run_in_threadpool(
+                text_layer.rebuild_text_layer, pdf_bytes, middle_json)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=400, detail=f"middle_json 不是合法 JSON: {e}")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.exception("重建文本层失败: %s", f.filename)
+            raise HTTPException(status_code=500, detail=f"重建文本层失败: {e}")
+        finally:
+            parse_active_jobs -= 1
+
+    return Response(
+        content=rebuilt,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="rebuilt.pdf"'},
+    )

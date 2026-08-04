@@ -20,17 +20,18 @@ unlimited_ocr/
 │   └── test_client.py       # sglang 接口验证脚本
 └── file_parse_service/      # MinerU 兼容解析服务 + 对比网页（主交付物）
     ├── app/                 # Python FastAPI 后端
-    │   ├── main.py          # POST /file_parse + GET /health
+    │   ├── main.py          # POST /file_parse + POST /rebuild_text_layer + GET /health
     │   ├── parser.py        # 核心：sglang content → content_list + markdown
     │   ├── sglang_client.py # 调 sglang（OpenAI 兼容接口）
     │   ├── pdf_utils.py     # PDF→图片、bbox 裁切、坐标换算
+    │   ├── text_layer.py    # 基于 MinerU middle_json 给 PDF 写入不可见文本层（render_mode=3）
     │   └── mineru_schema.py # 入参出参字段定义（对齐 MinerU）
     ├── web/                 # 前端（原生 JS，零框架）
     │   ├── index.html       # 双后端分屏对比台布局
     │   ├── style.css
-    │   ├── app.js           # 双后端顺序解析/可点击定位/对比弹窗/批量解析
+    │   ├── app.js           # 双后端顺序解析/可点击定位/对比弹窗/批量解析/重建文本层
     │   └── vendor/          # 离线第三方库（pdf.js / jsdiff）
-    ├── server.js            # Node 零依赖：静态托管 + 双后端代理 + 快照/批量接口
+    ├── server.js            # Node 零依赖：静态托管 + 双后端代理 + 快照/批量/重建文本层接口
     ├── snapshots/           # 历史快照 JSON 存储（运行时生成）
     ├── tests/               # 历史快照引用的原文归档目录（运行时生成，同名视为同一历史文件）
     ├── test_files/          # 批量解析的测试 PDF 目录
@@ -41,12 +42,14 @@ unlimited_ocr/
 
 ```
 浏览器 (http://localhost:9009)
-   ├─ Node server.js (9009)：托管网页 + 代理双后端 + 快照/批量接口
+   ├─ Node server.js (9009)：托管网页 + 代理双后端 + 快照/批量/重建文本层接口
    │     ├─ /api/parse?backend=uocr   → 转发 file_parse 服务 (8001)
-   │     └─ /api/parse?backend=mineru → 转发 MinerU (8000，含异步协议适配)
+   │     ├─ /api/parse?backend=mineru → 转发 MinerU (8000，含异步协议适配)
+   │     └─ /api/rebuild_text_layer    → 转发 file_parse 服务 (8001) 纯 PDF 加工
    │
    ├─ file_parse 服务 (8001)：MinerU 兼容接口，底层调 sglang
-   │     └─ Unlimited-OCR sglang 容器 (10000)：GPU 推理
+   │     ├─ Unlimited-OCR sglang 容器 (10000)：GPU 推理
+   │     └─ /rebuild_text_layer：PyMuPDF 按 middle_json 写不可见文本层（不调 sglang）
    │
    └─ MinerU 服务 (8000)：用户本地起的真实 MinerU（对比基准）
 ```
@@ -87,6 +90,12 @@ sglang 返回的 content 字符串格式（`skip_special_tokens=False` 保留特
 - 原文预览支持 PDF 与单张图片：PDF 使用 pdf.js 连续单页纵向渲染；图片文件使用右侧图片原文舞台渲染。
 - Markdown 预览优先基于 `content_list` 渲染可点击块；`text/table/image/chart/list/equation` 只要带 `page_idx` + 有效 bbox，点击后都应滚动到 PDF 对应页或图片原文舞台并高亮区域。
 - Markdown 工具栏的搜索框必须基于 `content_list` 建索引，而不是扫渲染后的 DOM。搜索范围应覆盖文本、表格文本、列表项、图片/图表 caption 与图片路径；回车后定位当前命中块，同步高亮 Markdown 块和 PDF/图片画布 bbox，同页其他命中可用弱高亮辅助核验。
+- **搜索高亮三层框机制**（PDF 画布，CSS class 见 `web/style.css`）：
+  - 🔵 蓝框 `pdf-current-rect`：当前命中块（粗框，脉冲动画），由 `placePdfHighlight` 画。
+  - 🟠 橘黄框 `pdf-search-rect`：**全局命中标记**——所有命中块（含跨页）在各自 PDF 页画淡橘黄框，当前命中块除外（它走蓝框）。由 `renderAllSearchRects`/`refreshAllSearchRects` 统一管理，页面渲染（`renderPdfPageCanvas`）、搜索触发（`applySearchQuery`）、切换命中（`placePdfHighlight` 末尾刷新）都会补画。**橘黄框必须跨页稳定**：无论当前命中在哪页，翻到任一命中页都应看到该页命中块的橘黄框，不能忽隐忽现。早期实现只画"同页其它命中"导致翻页时橘黄框消失，已改为全局。
+  - 🟢 绿框 `pdf-text-selection-rect`：文字级精确高亮，由 `engineTextLayer`（依赖重建文本层）/ccl/ink（视觉引擎）算出字符位置后 `renderPreciseTextRects` 画。
+- **清框分两级**：`clearPdfHighlights` 全清（含橘黄框，用于切换文件/清空搜索）；`clearCurrentPdfHighlight` 只清蓝框+绿框+located 状态，**保留各页橘黄框**（切换命中时用，避免橘黄框闪烁）。`placePdfHighlight` 必须用后者，否则会把刚画好的全局橘黄框清掉。
+- **异步绿框竞态保护**：`addPreciseTextHighlight` 是 async（textlayer 引擎需 await `getTextContent`），调用处不 await。快速切换命中时旧 Promise 可能在新命中清框后才返回，无校验会插入"幽灵绿框"并抢滚动。用全局 `highlightToken`（`placePdfHighlight` 开头 `++` 并捕获本次值，传给 `addPreciseTextHighlight`），await 后 `if (token !== highlightToken) return` 丢弃过期绿框。**新增任何异步高亮路径都要带 token 校验**。
 - 搜索命中块后还应尝试文字级高亮，但必须基于视觉画布完成：不要再依赖 PDF 内嵌文本层、`renderTextLayer` 或 DOM Range。前端应读取已渲染 PDF canvas/图片像素，在块 bbox 内检测真实墨迹行，再用 `content_list` 文本把搜索词映射到视觉行和横向位置。该能力是块级定位的增强，不能删除块级高亮，块级框应作为上下文保留。
 - 图片块点击本身也要触发定位；只保留 Markdown 链接的默认点击行为。
 - bbox 支持 MinerU/后端常见字段：`bbox`、`image_bbox`、`img_bbox`、`table_bbox`、`block_bbox`、`layout_bbox`、`rect`、`position`。**UOCR 和 MinerU 输出的 bbox 实测均为 0-1000 归一化**（非 PDF pt 坐标），历史快照或未来后端理论上可能出现 0-1 归一化或 PDF 页面坐标/预览像素。
@@ -105,6 +114,13 @@ sglang 返回的 content 字符串格式（`skip_special_tokens=False` 保留特
 ### 5. MinerU 异步协议适配（Node 代理层）
 MinerU 3.4.0 用异步任务：`POST /file_parse` 返回 `{task_id, result_url}`，需再 `GET result_url` 取真实结果。`server.js` 的 `handleMineruResponse` + `pollMineruResult` 做了透明适配，并统一 content_list（MinerU 返回字符串→parse 成数组）。前端无感知。
 
+### 5.1 MinerU 跨页表格合并已关闭（重建文本层精度相关）
+MinerU 容器（`D:\open_source_project\2.3_doc_process\MinerU\docker\compose.yaml` 的 `mineru-api` 段）已设环境变量 `MINERU_TABLE_MERGE_ENABLE=false`，关闭跨页表格拼接。原因：合并会让跨页大表的 html 拼接成超长字符串，重建文本层时单元格 bbox 估算严重失真；关闭后每页表格独立 html，定位更准。
+- 这个开关由 `mineru/backend/utils/runtime_utils.py` 的 `cross_page_table_merge` 读取，**只控制跨页拼接，不影响单页表格的 html 化**（已实测对照，单页表格 middle_json 完全相同）。
+- **表格文字进 html 是 `wired_table_model` 的固有输出，MinerU pipeline 后端没有配置项能让它输出单元格级 span**（查遍 CLI/API/pipeline 源码确认）。要实现表格内文字精确定位，只能在 `text_layer.py` 侧自行还原单元格坐标，无法从 MinerU 源头解决。现由 `app/table_grid.py` 从页面位图检测表格框线得到**真实**网格（见第 8 节），不再依赖估算；`model_output` 的 `layout_dets` 也只有整表 bbox + html，同样没有单元格坐标（已核对）。
+- 该开关关闭后跨页表格不再合并，但 `table_grid.py` 仍保留跨页表格组的处理逻辑（首页带 html、续页 `lines=[]` 空壳），以兼容开关被打开或换用其他 MinerU 部署的情况。
+- 重启 MinerU：`cd D:\open_source_project\2.3_doc_process\MinerU\docker && docker compose -f compose.yaml --profile api -p mineru up -d`（保持 8000 端口）。改 compose 后必须用此命令重建容器，单纯 restart 不会重读 compose 的 environment。
+
 ### 6. SGLang 部署的关键参数（12GB 显存）
 经反复调试确定的稳定参数（见 sglang_docker/Dockerfile）：
 ```
@@ -119,6 +135,22 @@ MinerU 3.4.0 用异步任务：`POST /file_parse` 返回 `{task_id, result_url}`
 ### 7. 模型来源
 不能用 HuggingFace（网络问题），用 **ModelScope**：路径 `PaddlePaddle/Unlimited-OCR`，已下载到 `D:\open_source_project\2.3_doc_process\models\Unlimited-OCR`，docker-compose 挂载该路径。
 
+### 8. 重建文本层（扫描件启用精准搜索，按需触发）
+扫描件/图片型 PDF 无文本层，前端 `engineTextLayer` 搜索引掣读 `page.getTextContent()` 返回空，降级为块级蓝框（无文字级绿框）。**「重建文本层」按钮**解决此问题，但**只有用户主动点击才触发**（不并入默认解析流程）：
+- 流程：前端先调 `/api/parse?backend=mineru`（附带 `return_middle_json=true`，若已有 MinerU 结果含 middle_json 则直接复用）→ 再把 `middle_json` + 原 PDF POST 到 `/api/rebuild_text_layer` → 返回重建后的 PDF。
+- 后端 `app/text_layer.py` 用 PyMuPDF 按 middle_json 的 span `bbox` 写入文本，**渲染模式 `render_mode=3`**（PDF 标准"不可见"模式，与 OCRmyPDF/Tesseract 同原理）：文本可搜索/选中但不绘制，不遮盖原图。CJK 用 PyMuPDF 内置 `china-s` 字体（PDF 阅读器/pdf.js 自带 CMap，无需嵌入字体文件）。
+- `extract_spans` 递归兼容三种 middle_json 结构：MinerU Pipeline/VLM 真实嵌套（`para_blocks → lines → spans`）、para_blocks 平铺（UOCR 简化版）、span 无 `content` 只有 `text`。`normalize_bbox_to_pt` auto 检测坐标范围（≤1 → 0-1 归一化；≤1000 → 0-1000；否则 pt），并按 middle_json `page_size` 与实际 PDF 页面比例二次换算（防 PDF 缩放）。
+- **空壳 block 回填（跨页落段修复）**：MinerU 偶尔在 `para_blocks` 留下 `lines=[]` 的 `type=text` 空壳 block（跨页落段、版面重排段落），真实内容在同页 `preproc_blocks` 里。`extract_spans` 遍历完 para+discarded 后，对每个 text 空壳按 bbox（IoU≥0.7）从 `preproc_blocks` 找匹配 block，`_walk_block` 回填其 lines/spans。image 类型空壳不回填。**不要**用全局 bbox IoU 对所有 preproc span 去重——实测 MinerU 会把不同段落标到同位置（IoU>0.9 但内容无关），误判会丢字。只补"para 明确留了空壳"的位置。
+- **表格框线网格定位（`app/table_grid.py`，表格内文字精确定位）**：MinerU pipeline 后端把表格 OCR 结果压成单个 `type=table` span，文字全在 `html` 字段（`<table><tr><td>...`），**无 `content` 键，无单元格级 bbox**，只有整表 bbox。早期实现按"列宽 ∝ 各列文字总长加权、行高均分"估算单元格 bbox（`_parse_table_html` + `_estimate_cell_bboxes`，现作为降级路径保留），实测在公文任务分解表上偏差很大：命中框中位高度 6.8pt（真实字高约 11pt）、46% 的框落在空白处，表现为绿框普遍偏在文字下方、窄成一条下划线。现改为从页面位图还原**真实**网格，三步：
+  1. **长直线检测**：灰度二值化（阈值 200——扫描件框线偏浅，170 会漏检约 30% 的线）后用倍增腐蚀求"连续墨迹长度 ≥ 20% 边长"的行/列，得到真实行列边界。纯 numpy，无需 opencv。
+  2. **网格对账**：检出的行数/列数与 html 的行数/列数比对，一致才采用。`parse_table_cells` 用占位矩阵展开 `rowspan/colspan`（旧的 `_parse_table_html` 忽略 span 属性，合并单元格之后的行会整体左移错位）。表格识别模型常给末列多加 `colspan=2` 伪影，仅当越界 cell 全部起始于末列时 clamp，否则判为竖线漏检并降级。
+  3. **单元格内墨迹行对齐**：cell 区域内做墨迹行投影得到真实文字行带，按各行墨迹宽度比例把 cell 文本切到对应行上（中文每行字数 ∝ 行宽，比按行数均分更贴合真实断行）。
+  实测（2026 年政府工作报告任务分解，34 页、400 个查询词）：命中框内墨迹密度 7.4%→24.5%（3.3×），错位框（密度<5%）46.2%→0.5%，框高中位 6.8pt→10.7pt，命中率维持 100%。耗时约 1.7s/34 页。
+  **任一环节对不上都保持旧的估算结果不变**（无框线表格、行列数与 html 不符、numpy 缺失均自动降级），只增不减。评估脚本见 `eval_table_textlayer.py`。
+- **写入性能**：`rebuild_text_layer` 对每个 span 用**整段 `tw.append`** 一次写入（render_mode=3 不可见，字间距只影响视觉不影响搜索）。早期为控制 justify 间距用逐字 append，实测每次调用 ~120μs 固定开销，2000+ 字占重建耗时 70%+；改整段后降到 ~7μs/字，重建提速约 2 倍（~370ms→~150ms）。字号由 bbox 高度约束，超宽则按宽度比例缩小。**不要再退回逐字写入**——除非未来要支持可见文本层且需要精确字间距。
+- 重建后前端把 Blob URL 加载到 pdf.js 预览（`loadPdfPreviewFromUrl` 复用），标记 `textLayerRebuilt=true`，自动切到「PDF文本层」引掣，搜索即可命中真实墨迹位置（绿框）。`rebuiltPdfUrl` 在切换文件/后端/历史快照时由 `clearPdfPreview → clearRebuiltTextLayer` 释放，避免内存泄漏。
+- `/rebuild_text_layer` 是独立路由（纯 PDF 加工，**不调 sglang/MinerU**），不破坏 `/file_parse` 的 MinerU 兼容入参出参。复用 `parse_lock` 串行 + 线程池避免抢资源。仅支持单个 PDF，图片不支持。
+
 ## 已知坑（踩过的雷）
 
 | 现象 | 根因 | 解法 |
@@ -132,6 +164,15 @@ MinerU 3.4.0 用异步任务：`POST /file_parse` 返回 `{task_id, result_url}`
 | MinerU 解析超时/拿不到结果 | MinerU 异步协议，结果在 result_url | Node 代理层自动轮询跟踪 |
 | `HF 无法下载模型` | HuggingFace 网络不通 | 改用 ModelScope |
 | 多页 PDF 只解析出前几页、后续页内容缺失/定位错页 | `--context-length 8192`（12GB 显存硬约束）下 multi-page base 模式输入图 token + 输出 token 共享额度，喂多页时输出中途被硬截断 | Python 层分块推理 `infer_chunked`（默认 4 页/块，`FP_MAX_PAGES_PER_CHUNK` 可调），分块合并后 page_idx 与原 PDF 页码对齐 |
+| 重建文本层后某些页文字搜不到（content_list 有但 PDF 文本层空） | MinerU 把跨页落段真实内容放进 `preproc_blocks`，`para_blocks` 只留 `lines=[]` 空壳，`extract_spans` 不遍历 preproc 就漏了 | `extract_spans` 对 para 里 text 空壳按 bbox(IoU≥0.7) 从 preproc_blocks 回填；**不要**全局 IoU 去重（MinerU 会把不同段落标同位置） |
+| 表格内文字重建文本层后搜不到、绿框只盖整表 | MinerU 表格 OCR 输出单个 `type=table` span，文字全在 `html` 字段（无 content、无单元格 bbox），`_leaf_text` 不读 html 就整表丢字 | `_walk_block` 检测 html 字段走专用分支，解析 `<tr>/<td>` 拆成独立 span |
+| 表格绿框偏在文字下方、窄成一条下划线（"定位很一般"） | 单元格 bbox 靠"行高均分 + 列宽按字数加权"估算，与真实排版差距大（实测 46% 的框落在空白处、框高只有真实字高的 60%）；且旧解析忽略 `rowspan/colspan`，合并单元格之后的行整体左移 | `app/table_grid.py` 从页面位图检测表格框线还原真实网格 + 单元格内墨迹行对齐；`parse_table_cells` 用占位矩阵展开 span 属性。对不上时自动降级回估算 |
+| 表格内跨行的词在前端搜不出绿框 | `engineTextLayer` 把 item 按视觉行重排后再拼接，同一单元格的多行之间会插进其它列的文字，跨行词拼不回来（实测整表块下命中率 100%→77%） | 内容流原序与视觉行序**两路各匹配一次取并集**（`collectTextLayerHits`）；命中跨多行时按基线分组、每行各出一个框，不再用一个大框横跨多行 |
+| 重建文本层慢（~370ms，多页 PDF 卡顿） | 逐字 `tw.append`（justify/fill 模式控字间距）每次调用 ~120μs 固定开销，2000+ 字占 70% | 改整段 `tw.append`（render_mode=3 不可见，字间距无关搜索），降到 ~150ms |
+| 搜索切换命中时 PDF 出现"幽灵绿框"/页面错位滚动 | `addPreciseTextHighlight` async 不 await，旧 Promise 返回后无校验直接插绿框+抢滚动 | 全局 `highlightToken`，`placePdfHighlight` 开头 `++` 捕获，async await 后 `if (token !== highlightToken) return` 丢弃过期 |
+| 搜索橘黄框翻页后消失（"忽隐忽现"） | `getSearchPageMatches` 只画同页其它命中，跨页命中不画 | 改全局：`renderAllSearchRects`/`refreshAllSearchRects` 给所有命中页画橘黄框，`placePdfHighlight` 切换命中时刷新其它页 |
+| MinerU 容器改 compose 后环境变量没生效 | `docker restart` / `docker compose restart` 不重读 compose 的 environment | `docker compose -f compose.yaml --profile api -p mineru up -d`（up 会检测变化重建容器） |
+| file_parse 服务手动 taskkill 后又自动起来 | 服务由 PM2 守护（`pm2 list` 的 `file_parse`），kill 后立即被拉起 | 用 `pm2 restart file_parse`，不要手动 kill |
 
 ## 常用命令
 
@@ -155,7 +196,8 @@ curl -X POST http://127.0.0.1:8001/file_parse -F "files=@test.pdf" -F "return_md
 
 - `response_format_zip=true` → 返回 400（只支持 JSON）
 - `middle_json` 是简化版（按页聚合，非 MinerU 完整 para_blocks 嵌套）
-- 跨页表格合并不支持
+- 跨页表格合并不支持（已通过 MinerU `MINERU_TABLE_MERGE_ENABLE=false` 关闭，不再合并）
+- **表格单元格 bbox 是估算**（MinerU 不提供单元格坐标，`text_layer.py` 按 html 行列网格 + 列文字加权估算），精度为行/列级非像素级。`lines_deleted:true` 的纯占位表格（无 html）无法定位文字，只能整表蓝框兜底。
 - content_list 的细分类型（equation/table/list）靠文本特征启发式推断（模型只给 title/text）
 - 异步 /tasks 轮询接口未实现（file_parse 是同步的）
 

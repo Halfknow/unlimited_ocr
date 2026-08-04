@@ -151,6 +151,7 @@ select.invalid {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .status-bar {
@@ -870,7 +871,100 @@ select.invalid {
 }
 
 .pdf-tabs {
-  justify-content: space-between;
+  /* 覆盖 .pane-tabs 的 column 布局：PDF 预览栏标题/按钮/翻页同一行 */
+  flex-direction: row;
+  flex-wrap: nowrap;
+  /* nowrap：长文件名靠标题省略号截断，而不是把按钮/翻页挤换行 */
+}
+
+/* PDF 预览栏标题：吃掉剩余宽度，长文件名省略号截断，避免挤压按钮和翻页 */
+.pdf-tabs .pane-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 重建文本层按钮：吃掉标题与按钮之间的剩余空间，使按钮紧挨翻页 nav（右侧成组） */
+.rebuild-tl-btn {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s, border-color .15s, color .15s;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.rebuild-tl-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, .08);
+  border-color: var(--blue);
+  color: var(--blue);
+}
+.rebuild-tl-btn:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+.rebuild-tl-btn.loading {
+  color: var(--blue);
+  border-color: var(--blue);
+  opacity: .9;
+}
+.rebuild-tl-btn.loading::before {
+  content: '↻';
+  display: inline-block;
+  animation: spin 1s linear infinite;
+}
+.rebuild-tl-btn.done {
+  color: #16a34a;
+  border-color: #16a34a;
+  background: rgba(22, 163, 74, .08);
+  opacity: .9;
+}
+.rebuild-tl-btn.done::before {
+  content: '✓';
+  font-weight: 700;
+}
+
+/* 重新重建按钮：仅在已重建（done）后出现，刷新圆圈 icon */
+.rebuild-tl-redo {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  margin-left: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s, transform .4s;
+}
+.rebuild-tl-redo:hover:not(:disabled) {
+  color: var(--blue);
+  border-color: var(--blue);
+  background: rgba(37, 99, 235, .08);
+  transform: rotate(-180deg);   /* 悬停时图标旋转半圈，强化“刷新”语义 */
+}
+.rebuild-tl-redo:disabled {
+  cursor: not-allowed;
+  opacity: .5;
+}
+.rebuild-tl-redo[hidden] {
+  display: none;
+}
+.rebuild-tl-redo .redo-icon {
+  fill: currentColor;
 }
 
 .pdf-info {

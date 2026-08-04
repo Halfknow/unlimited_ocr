@@ -14,6 +14,7 @@ let pdfDoc = null, pdfPageNum = 1, pdfTotalPages = 0;
 let pdfRenderToken = 0, pdfPageObserver = null, pdfScrollTicking = false;
 let pdfLoadToken = 0;           // PDF 文档加载竞态保护：连续加载时丢弃旧的过期请求
 let activePdfHighlight = null;  // {pageNum, bbox, textQuery}
+let highlightToken = 0;         // 高亮竞态保护：快速切换命中时丢弃旧的异步文字级绿框
 let sourcePreviewMode = 'none'; // none / pdf / image
 let sourceImageUrl = null;
 let sourceImageUrlObject = false;
@@ -32,6 +33,8 @@ let activeSearchQuery = '';
 let locateEngine = 'textlayer'; // 文字级定位引擎：textlayer/ccl/ink，搜索时可切换对比
 let locateDebug = false;        // 调试开关：开启后可视化连通域/墨迹引擎的中间态（字符bbox/行带）
 let lastLocateDebug = null;     // 引擎最近一次的调试中间态 {kind, rects[]} 供 addPreciseTextHighlight 渲染
+// 重建文本层相关：仅当用户点击「重建文本层」按钮时才触发，把扫描件经 MinerU 解析后写入不可见文本层
+let textLayerRebuilt = false;   // 当前预览是否已是重建文本层后的 PDF
 
 // ============ 初始化 ============
 window.addEventListener('DOMContentLoaded', () => {
@@ -41,6 +44,7 @@ window.addEventListener('DOMContentLoaded', () => {
   bindUpload(); bindBackendTabs(); bindDataTabs(); bindPdfNav();
   bindParse(); bindCompare(); bindBatch(); bindHistory();
   bindResultSearch();
+  bindRebuildTextLayer();
   bindModals();
   $('copy-current').addEventListener('click', copyCurrentView);
   $('cancel-btn').addEventListener('click', cancelCurrentWork);
@@ -164,6 +168,7 @@ function addFile(file) {
     $('pdf-viewer').innerHTML = '<span class="placeholder">该文件类型暂不支持原文预览</span>';
     $('pdf-page-info').textContent = '无预览';
   }
+  updateRebuildTlButton();
   updateSummary();
 }
 
@@ -327,6 +332,8 @@ async function parseOne(backend, file, signal, pageConfig) {
   if (backend === 'mineru') {
     fd.append('backend', 'pipeline');
     fd.append('parse_method', 'auto');
+    // 重建文本层需要 middle_json 的精确 bbox，顺带取回（Pipeline 后端本就生成）
+    fd.append('return_middle_json', 'true');
   }
   fd.append('return_md', 'true');
   fd.append('return_content_list', 'true');
@@ -411,6 +418,8 @@ function setWorkBusy(isBusy, label) {
   $('batch-btn').disabled = isBusy;
   $('batch-run').disabled = isBusy;
   $('concurrency-run').disabled = isBusy;
+  // 解析过程不阻塞重建（重建是独立流程），但批量/并发时禁用避免抢资源
+  updateRebuildTlButton();
 }
 
 function cancelCurrentWork(silent) {
@@ -670,6 +679,8 @@ function applySearchQuery(query, options = {}) {
   searchMatches = buildSearchMatches(query);
   renderSearchMarks();
   updateSearchCount();
+  // 给已渲染的 PDF 页补画全局橘黄框（命中块跨页稳定可见）
+  refreshAllSearchRects();
   if (options.focus && searchMatches.length) focusSearchMatch(0);
 }
 
@@ -783,6 +794,10 @@ function clearSearchState(options = {}) {
   activeSearchQuery = '';
   clearSearchMarks();
   updateSearchCount();
+  // 清空搜索时移除所有 PDF 高亮（橘黄框 + 当前蓝框/绿框）
+  clearPdfHighlights();
+  activePdfHighlight = null;
+  refreshAllSearchRects();
   if (options.clearInput) {
     const input = $('result-search-input');
     if (input) input.value = '';
@@ -815,13 +830,52 @@ function scrollElementIntoContainer(el, container, offset = 0) {
   container.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
 }
 
-function getSearchPageMatches(pageNum, sourceIndex) {
+// 取指定页的命中块列表。excludeIndex 提供时排除该 block（当前命中走蓝框，不画橘黄）。
+function getSearchPageMatches(pageNum, excludeIndex) {
   if (!activeSearchQuery || !searchMatches.length) return [];
   return searchMatches.filter(match =>
     match.pageNum === pageNum &&
     match.bbox &&
-    match.blockIndex !== sourceIndex
+    match.blockIndex !== excludeIndex
   );
+}
+
+// 给一个已渲染的 PDF 页画该页所有命中块的橘黄框（全局命中标记，跨页稳定可见）。
+// excludeIndex 提供时排除该 block（当前命中用蓝框突出，不与橘黄重叠）。
+// 每次调用先清掉该页旧的 pdf-search-rect，避免重复堆积。
+function renderAllSearchRects(pageBox, excludeIndex = null) {
+  if (!pageBox) return;
+  const layer = pageBox.querySelector('.pdf-highlight-layer');
+  const stage = pageBox.querySelector('.pdf-canvas-stage');
+  if (!layer || !stage) return;
+  layer.querySelectorAll('.pdf-search-rect').forEach(el => el.remove());
+  if (!activeSearchQuery) return;
+  const pageNum = Number(pageBox.dataset.page) || 1;
+  getSearchPageMatches(pageNum, excludeIndex).forEach(match => {
+    const norm = normalizePdfBbox(match.bbox, stage);
+    if (!norm) return;
+    const rect = document.createElement('div');
+    rect.className = 'pdf-selection-rect pdf-search-rect';
+    rect.style.left = `${norm.x0 * 100}%`;
+    rect.style.top = `${norm.y0 * 100}%`;
+    rect.style.width = `${(norm.x1 - norm.x0) * 100}%`;
+    rect.style.height = `${(norm.y1 - norm.y0) * 100}%`;
+    layer.appendChild(rect);
+  });
+}
+
+// 给所有已渲染的 PDF 页补画橘黄框（搜索触发/切换命中时调用，覆盖懒加载已渲染的页）。
+// excludePageNum 指定时跳过该页（该页已由调用方单独处理）。
+function refreshAllSearchRects(excludePageNum) {
+  document.querySelectorAll('.pdf-page[data-rendered="true"]').forEach(pageBox => {
+    const num = Number(pageBox.dataset.page);
+    if (excludePageNum && num === excludePageNum) return;  // 该页已由调用方处理
+    const isCurrent = activePdfHighlight && num === activePdfHighlight.pageNum;
+    // 当前命中页：排除当前命中块（它走蓝框）；其它页：全画
+    const excludeIdx = isCurrent && activePdfHighlight.sourceIndex != null
+      ? activePdfHighlight.sourceIndex : null;
+    renderAllSearchRects(pageBox, excludeIdx);
+  });
 }
 
 function appendSearchRects(layer, stage, pageNum, sourceIndex) {
@@ -974,6 +1028,7 @@ async function loadPdfPreview(file) {
     pdfDoc = doc;
     pdfTotalPages = pdfDoc.numPages; pdfPageNum = 1;
     await renderPdfContinuous();
+    updateRebuildTlButton();
   } catch(e) {
     if (token !== pdfLoadToken) return;
     $('pdf-viewer').innerHTML = `<span class="placeholder" style="color:#ef4444;">PDF加载失败: ${escapeHtml(errorText(e))}</span>`;
@@ -998,6 +1053,7 @@ async function loadPdfPreviewFromUrl(url, name) {
     pdfDoc = doc;
     pdfTotalPages = pdfDoc.numPages; pdfPageNum = 1;
     await renderPdfContinuous();
+    updateRebuildTlButton();   // PDF 加载完成后启用「重建文本层」按钮（历史快照也走这里）
   } catch(e) {
     if (token !== pdfLoadToken) return;   // 过期错误也忽略
     $('pdf-viewer').innerHTML = `<span class="placeholder" style="color:#ef4444;">历史 PDF 加载失败: ${escapeHtml(errorText(e))}</span>`;
@@ -1105,6 +1161,253 @@ function sourcePathToUrl(sourcePath) {
   return name ? `api/tests/${encodeURIComponent(name)}` : '';
 }
 
+// ============ 重建文本层（扫描件/图片型 PDF 启用精准搜索） ============
+// 仅当用户点击「重建文本层」按钮时才触发：
+//   1) 用 MinerU 解析当前 PDF 拿 middle_json（若已有 MinerU 结果含 middle_json 则复用）
+//   2) 把 middle_json + 原 PDF POST 到 /api/rebuild_text_layer，PyMuPDF 写入不可见文本层
+//   3) 加载重建 PDF 到 pdf.js 预览，标记 textLayerRebuilt=true
+//   4) 自动切到「PDF文本层」引擎，搜索时即可命中真实墨迹位置（绿框）
+function bindRebuildTextLayer() {
+  const btn = $('rebuild-text-layer-btn');
+  if (btn) btn.addEventListener('click', rebuildTextLayerForCurrent);
+  const redo = $('rebuild-text-layer-redo');
+  if (redo) redo.addEventListener('click', redoRebuildTextLayer);
+}
+
+function updateRebuildTlButton() {
+  const btn = $('rebuild-text-layer-btn');
+  if (!btn) return;
+  // 仅当前预览为 PDF 且未在解析中时可用；图片/无文件/历史原文加载中先禁用，加载完成后再放开
+  const isPdf = selectedFileKind === 'pdf' || sourcePreviewMode === 'pdf';
+  const busy = !!(currentWorkKind && currentWorkKind !== 'parse');
+  btn.disabled = !isPdf || busy || textLayerRebuilt;
+  btn.classList.toggle('done', textLayerRebuilt);
+  // 重新重建按钮：仅在已重建（done）后显示
+  const redo = $('rebuild-text-layer-redo');
+  if (redo) {
+    redo.hidden = !textLayerRebuilt;
+    redo.disabled = busy;
+  }
+}
+
+function setRebuildTlState(state, label) {
+  const btn = $('rebuild-text-layer-btn');
+  if (!btn) return;
+  btn.classList.remove('loading', 'done');
+  btn.disabled = false;
+  if (state === 'loading') {
+    btn.classList.add('loading');
+    btn.disabled = true;
+  } else if (state === 'done') {
+    btn.classList.add('done');
+    btn.disabled = true;
+  } else if (state === 'disabled') {
+    btn.disabled = true;
+  }
+  const labelEl = btn.querySelector('.rebuild-tl-label');
+  if (labelEl && label) labelEl.textContent = label;
+}
+
+function clearRebuiltTextLayer() {
+  textLayerRebuilt = false;
+  const btn = $('rebuild-text-layer-btn');
+  if (btn) {
+    btn.classList.remove('loading', 'done');
+    const labelEl = btn.querySelector('.rebuild-tl-label');
+    if (labelEl) labelEl.textContent = '重建文本层';
+  }
+  const redo = $('rebuild-text-layer-redo');
+  if (redo) redo.hidden = true;
+}
+
+async function rebuildTextLayerForCurrent() {
+  const btn = $('rebuild-text-layer-btn');
+  if (!btn || btn.disabled) return;
+  // 必须是 PDF 预览（上传的 File 或历史快照原文均可）
+  if (selectedFileKind !== 'pdf' && sourcePreviewMode !== 'pdf') {
+    toast('仅 PDF 文件支持重建文本层', 'error');
+    return;
+  }
+  if (sourcePreviewMode !== 'pdf') {
+    toast('请先加载 PDF 原文预览', 'error');
+    return;
+  }
+  await _doRebuildTextLayer();
+}
+
+async function redoRebuildTextLayer() {
+  const redo = $('rebuild-text-layer-redo');
+  if (!redo || redo.disabled) return;
+  // 重置已重建状态：解除主按钮 disabled，隐藏 redo，然后重新走一遍重建流程
+  textLayerRebuilt = false;
+  const btn = $('rebuild-text-layer-btn');
+  if (btn) btn.disabled = false;
+  redo.hidden = true;
+  await _doRebuildTextLayer();
+}
+
+async function _doRebuildTextLayer() {
+  // Step 1: 拿 middle_json —— 优先复用已有 MinerU 结果（含历史快照还原的结果）
+  setRebuildTlState('loading', 'MinerU 解析中…');
+  let middleJson = null;
+  try {
+    middleJson = await fetchMiddleJsonForRebuild();
+  } catch (e) {
+    if (isAbortError(e)) { setRebuildTlState('idle', '重建文本层'); return; }
+    setRebuildTlState('idle', '重建文本层');
+    toast('获取 middle_json 失败: ' + errorText(e), 'error');
+    return;
+  }
+  if (!middleJson) {
+    setRebuildTlState('idle', '重建文本层');
+    return;
+  }
+
+  // Step 2: 准备原文 PDF 字节
+  //   - 上传的文件：直接用 selectedFile (File 对象)
+  //   - 历史快照：selectedFile 为 null，从 selectedSourceRef.url (api/tests/<name>) fetch 拿 Blob
+  setRebuildTlState('loading', '加载原文中…');
+  let pdfSource = selectedFile;
+  let pdfName = (currentFileMeta && currentFileMeta.name) || 'source.pdf';
+  if (!pdfSource) {
+    const sourceUrl = selectedSourceRef && (selectedSourceRef.url || sourcePathToUrl(selectedSourceRef.path));
+    if (!sourceUrl) {
+      setRebuildTlState('idle', '重建文本层');
+      toast('无法获取原文 PDF（无 selectedFile 且无历史原文 URL）', 'error');
+      return;
+    }
+    try {
+      const rel = sourceUrl.replace(/^\/+/, '');   // 兼容子路径部署
+      const resp = await fetch(rel);
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      pdfSource = await resp.blob();
+    } catch (e) {
+      setRebuildTlState('idle', '重建文本层');
+      toast('获取原文 PDF 失败: ' + errorText(e), 'error');
+      return;
+    }
+  }
+
+  // Step 3: 调重建接口
+  setRebuildTlState('loading', '重建文本层中…');
+  let rebuiltBlob;
+  try {
+    rebuiltBlob = await postRebuildTextLayer(pdfSource, middleJson, pdfName);
+  } catch (e) {
+    setRebuildTlState('idle', '重建文本层');
+    toast('重建文本层失败: ' + errorText(e), 'error');
+    return;
+  }
+
+  // Step 4: 加载重建 PDF 到预览（await 等渲染完成后再标 done，避免异步竞态把状态冲掉）
+  try {
+    await loadRebuiltPdfPreview(rebuiltBlob);
+    setRebuildTlState('done', '已重建文本层');
+    // 自动切到 PDF文本层 引擎，让用户立刻能用精准搜索
+    const eng = $('locate-engine');
+    if (eng) eng.value = 'textlayer';
+    locateEngine = 'textlayer';
+    toast('文本层已重建，可使用「PDF文本层」引擎搜索高亮', 'success');
+  } catch (e) {
+    setRebuildTlState('idle', '重建文本层');
+    toast('加载重建 PDF 失败: ' + errorText(e), 'error');
+  }
+}
+
+async function fetchMiddleJsonForRebuild() {
+  // 优先复用当前 MinerU 结果里的 middle_json（双后端解析时已带 return_middle_json=true）
+  const mineruData = resultMap.mineru;
+  const mineruParts = mineruData && getResultPartsByName(mineruData, currentFileMeta && currentFileMeta.name);
+  if (mineruParts && mineruParts.middle_json) {
+    return mineruParts.middle_json;
+  }
+  // 否则单独发起一次 MinerU 解析（仅取 middle_json）—— 仅对上传的文件可用
+  if (!selectedFile) {
+    throw new Error('当前历史快照无 middle_json，且无原始文件可重新解析；请重新上传该 PDF 后再重建');
+  }
+  const fd = new FormData();
+  fd.append('files', selectedFile);
+  if (selectedFileKind === 'pdf') {
+    const cfg = validatePageRange();
+    fd.append('start_page_id', String(cfg.start));
+    if (cfg.end !== null) fd.append('end_page_id', String(cfg.end));
+  } else {
+    fd.append('start_page_id', '0');
+  }
+  fd.append('backend', 'pipeline');
+  fd.append('parse_method', 'auto');
+  fd.append('return_middle_json', 'true');
+  const r = await fetch('api/parse?backend=mineru', { method: 'POST', body: fd });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({ detail: r.statusText }));
+    throw new Error(errorText(err.detail || err.error || `HTTP ${r.status}`));
+  }
+  const data = await r.json();
+  const parts = getResultPartsByName(data, currentFileMeta && currentFileMeta.name);
+  if (!parts || !parts.middle_json) {
+    throw new Error('MinerU 未返回 middle_json（可能该文件无可识别文本）');
+  }
+  return parts.middle_json;
+}
+
+function getResultPartsByName(data, fileName) {
+  // MinerU/UOCR results 信封: {results: {<stem>: {md_content, content_list, middle_json, ...}}}
+  // key 是文件 stem（去后缀），用文件名 stem 匹配
+  if (!data || !data.results) return null;
+  const stem = (fileName || '').replace(/\.[^.]+$/, '');
+  // 优先精确 stem，其次任意一个（单文件场景）
+  return data.results[stem] || Object.values(data.results)[0] || null;
+}
+
+async function postRebuildTextLayer(fileOrBlob, middleJson, filename) {
+  const fd = new FormData();
+  // File 和 Blob 都能 append；历史原文是 fetch 来的 Blob，需显式指定文件名
+  const name = filename || (fileOrBlob && fileOrBlob.name) || 'source.pdf';
+  fd.append('files', fileOrBlob, name);
+  fd.append('middle_json', typeof middleJson === 'string' ? middleJson : JSON.stringify(middleJson));
+  const r = await fetch('api/rebuild_text_layer', { method: 'POST', body: fd });
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try {
+      const ct = r.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const err = await r.json();
+        msg = errorText(err.detail || err.error || msg);
+      } else {
+        msg = (await r.text()) || msg;
+      }
+    } catch (_) {}
+    throw new Error(msg);
+  }
+  return await r.blob();
+}
+
+async function loadRebuiltPdfPreview(blob) {
+  // 直接从 blob 读字节加载，不创建 ObjectURL（避免 fetch blob: 在某些环境受限，
+  // 也避免 clearPdfPreview→clearRebuiltTextLayer 提前 revokeObjectURL 导致 Failed to fetch）
+  const token = ++pdfLoadToken;
+  clearPdfPreview();
+  textLayerRebuilt = true;   // 标记为已重建（clearPdfPreview 内部会先清掉，这里重新置上）
+  sourcePreviewMode = 'pdf';
+  const name = (currentFileMeta && currentFileMeta.name) || 'rebuilt.pdf';
+  $('preview-title').textContent = `PDF 原文 · ${name}`;
+  $('pdf-viewer').classList.add('continuous');
+  $('pdf-viewer').innerHTML = '<span class="placeholder">正在加载重建文本层 PDF...</span>';
+  try {
+    const buf = await blob.arrayBuffer();
+    if (token !== pdfLoadToken) return;
+    const doc = await pdfjsLib.getDocument({ data: buf }).promise;
+    if (token !== pdfLoadToken) { if (doc.destroy) doc.destroy(); return; }
+    pdfDoc = doc;
+    pdfTotalPages = pdfDoc.numPages; pdfPageNum = 1;
+    await renderPdfContinuous();
+  } catch (e) {
+    if (token !== pdfLoadToken) return;
+    $('pdf-viewer').innerHTML = `<span class="placeholder" style="color:#ef4444;">重建 PDF 加载失败: ${escapeHtml(errorText(e))}</span>`;
+    throw e;   // 抛给上层 toast
+  }
+}
+
 function bindPdfNav() {
   $('pdf-prev').addEventListener('click', () => { if(pdfDoc&&pdfPageNum>1) scrollToPdfPage(pdfPageNum-1); });
   $('pdf-next').addEventListener('click', () => { if(pdfDoc&&pdfPageNum<pdfTotalPages) scrollToPdfPage(pdfPageNum+1); });
@@ -1150,6 +1453,8 @@ function clearPdfPreview() {
     sourceImageUrl = null;
     sourceImageUrlObject = false;
   }
+  // 释放重建文本层的 Blob URL（若有），并重置按钮状态
+  clearRebuiltTextLayer();
   $('pdf-viewer').classList.remove('continuous');
   $('pdf-page-info').textContent = '未加载';
   $('preview-title').textContent = '原文预览';
@@ -1237,6 +1542,10 @@ async function renderPdfPageCanvas(num, pageBox, token) {
     pageBox.dataset.rendered = 'true';
     pageBox.__pdfPageProxy = page;
     pageBox.__pdfViewport = vp;
+    // 该页所有命中块画橘黄框（全局命中标记，跨页稳定可见）
+    const curIdx = (activePdfHighlight && activePdfHighlight.pageNum === num) ? activePdfHighlight.sourceIndex : null;
+    renderAllSearchRects(pageBox, curIdx);
+    // 当前命中块画蓝框 + 文字级绿框（替代该块的橘黄框）
     if (activePdfHighlight && activePdfHighlight.pageNum === num) {
       placePdfHighlight(pageBox, activePdfHighlight.bbox, activePdfHighlight.blk, activePdfHighlight.sourceIndex, { textQuery: activePdfHighlight.textQuery || '' });
     }
@@ -1259,7 +1568,8 @@ async function scrollToPdfPage(num, bbox, blk, sourceIndex = null, options = {})
     placePdfHighlight(pageBox, bbox, blk, sourceIndex, options);
   } else {
     activePdfHighlight = null;
-    clearPdfHighlights();
+    // 无 bbox 翻页：清当前命中标记，保留各页橘黄框
+    clearCurrentPdfHighlight();
     placeSearchOnlyPdfHighlights(pageBox, targetPage, sourceIndex);
   }
   scrollPdfViewerToHighlight(container, pageBox, bbox);
@@ -1294,13 +1604,23 @@ function clearPdfHighlights() {
   document.querySelectorAll('.source-image-box.located').forEach(el => el.classList.remove('located'));
 }
 
+// 只清当前命中标记（蓝框 pdf-current-rect + 绿框 pdf-text-selection-rect + located 状态），
+// 保留各页的橘黄命中标记（pdf-search-rect），供切换命中/翻页时橘黄框稳定存在。
+function clearCurrentPdfHighlight() {
+  document.querySelectorAll('.pdf-current-rect').forEach(el => el.remove());
+  document.querySelectorAll('.pdf-text-selection-rect').forEach(el => el.remove());
+  document.querySelectorAll('.pdf-page.located').forEach(el => el.classList.remove('located'));
+  document.querySelectorAll('.source-image-box.located').forEach(el => el.classList.remove('located'));
+}
+
 function placePdfHighlight(pageBox, bbox, blk, sourceIndex = null, options = {}) {
   const layer = pageBox && pageBox.querySelector('.pdf-highlight-layer');
   if (!layer) return;
   const stage = pageBox.querySelector('.pdf-canvas-stage');
   const pageNum = Number(pageBox.dataset.page) || 1;
   const norm = normalizePdfBbox(bbox, stage);
-  clearPdfHighlights();
+  // 只清全局的当前命中标记（蓝框/绿框/located），不动各页橘黄框（由 renderAllSearchRects 管理）
+  clearCurrentPdfHighlight();
   if (!norm) {
     placeSearchOnlyPdfHighlights(pageBox, pageNum, sourceIndex);
     return;
@@ -1313,11 +1633,16 @@ function placePdfHighlight(pageBox, bbox, blk, sourceIndex = null, options = {})
   rect.style.width = `${(norm.x1 - norm.x0) * 100}%`;
   rect.style.height = `${(norm.y1 - norm.y0) * 100}%`;
   layer.appendChild(rect);
-  appendSearchRects(layer, stage, pageNum, sourceIndex);
+  // 该页其它命中块画橘黄框（当前块 sourceIndex 排除，已用蓝框）
+  renderAllSearchRects(pageBox, sourceIndex);
+  // 刷新其它已渲染页的橘黄框（跨页命中标记，避免切换命中时其它页橘黄框丢失）
+  refreshAllSearchRects(pageNum);
   setLocatorHint(blk, pageNum, bbox);
   if (options.textQuery) {
     // 文本层引擎需 await getTextContent，异步执行不阻塞滚动定位
-    addPreciseTextHighlight(pageBox, layer, stage, bbox, blk, options.textQuery, rect).catch(() => {});
+    // 传入本次 highlightToken，await 后校验：若已切到别的命中则丢弃本次绿框
+    const myToken = ++highlightToken;
+    addPreciseTextHighlight(pageBox, layer, stage, bbox, blk, options.textQuery, rect, myToken).catch(() => {});
   }
 }
 
@@ -1386,11 +1711,14 @@ function refreshActiveHighlight() {
   }
 }
 
-async function addPreciseTextHighlight(pageBox, layer, stage, bbox, blk, textQuery, contextRect) {
+async function addPreciseTextHighlight(pageBox, layer, stage, bbox, blk, textQuery, contextRect, token) {
   const query = String(textQuery || '').trim();
   if (!query || !layer || !stage) return 0;
   const blockNorm = normalizePdfBbox(bbox, stage);
   const rects = await estimateVisualTextRectsFromBlock(stage, blk, query, blockNorm);
+
+  // 竞态保护：await 期间若已切到别的命中（token 过期），丢弃本次绿框，避免幽灵绿框/错位滚动
+  if (token !== highlightToken) return 0;
 
   // 调试可视化：即使最终命中为空，也画中间态（字符连通域/墨迹行带），便于排查
   if (locateDebug && lastLocateDebug) {
@@ -1682,17 +2010,31 @@ async function engineTextLayer(stage, blk, query, blockNorm) {
   }
   if (!inBlock.length) return [];
 
-  // 2. 按阅读顺序排序（先 y 中心分桶同行，组内按 x），拼接连续文本并记录字符→item 映射
+  // 2. 拼接匹配。用两种 item 顺序各跑一次取并集：
+  //    - 内容流原序：重建的表格文本层按「单元格 → 单元格内每行」写入，同一单元格的
+  //      多行在内容流里天然相邻；按视觉行重排会在这些行之间插进其它列的文字，单元格内
+  //      跨行的词就拼不回来了（实测整表块下命中率 100% vs 77%）
+  //    - 视觉行序：原生 PDF 的内容流可能本就乱序，需按 y/x 重排才拼得出阅读顺序
   const rowTol = Math.max(2, blockH * 0.25);
-  inBlock.sort((p, q) => {
+  const byReading = inBlock.slice().sort((p, q) => {
     const cyP = p.f, cyQ = q.f;             // 用基线 f 近似行
     if (Math.abs(cyP - cyQ) > rowTol) return cyQ - cyP;   // PDF y 大的（视觉上方）在前
     return p.e - q.e;                        // 同行按 x
   });
-  // 构建：concatText（规范化后）+ map[i] = { itemIdx, charStartInItem(规范化后), charEndInItem }
+  const rects = [
+    ...collectTextLayerHits(inBlock, queryNorm, sourceW, sourceH),
+    ...collectTextLayerHits(byReading, queryNorm, sourceW, sourceH),
+  ];
+  return mergeNearbyRects(rects.filter(Boolean)).slice(0, 12);
+}
+
+// 把一组 text item 按给定顺序拼成整串文本做子串匹配，命中处映射回归一化矩形。
+// 命中跨多个 item 时按基线分组，每行各出一个框（与浏览器选中跨行文本的表现一致），
+// 避免用一个大框横跨多行——那会盖住行间其它列的内容。
+function collectTextLayerHits(items, queryNorm, sourceW, sourceH) {
   let concatNorm = '';
   const charMap = [];                        // 每个 concatNorm 字符 → { itemIdx, ratioStart, ratioEnd }
-  inBlock.forEach((it, idx) => {
+  items.forEach((it, idx) => {
     const norm = normalizePreciseText(it.str);
     if (!norm) return;
     const normLen = norm.length;
@@ -1701,34 +2043,35 @@ async function engineTextLayer(stage, blk, query, blockNorm) {
     }
     concatNorm += norm;
   });
-
-  // 3. 跨 item 子串匹配：在拼接文本里找所有命中
   const hits = findNormalizedTextHits(concatNorm, queryNorm, 12);
   if (!hits.length) return [];
 
-  // 4. 每个命中映射回涉及的 items，取这些字符段的 x 并集，y 取 item 基线
   const rects = [];
   for (const hit of hits) {
-    let x0pt = Infinity, x1pt = -Infinity, fUse = 0, itemHUse = 1;
+    const lines = new Map();                 // 基线 f（取整分桶）→ 该行命中的 x 区间
     for (let ci = hit.start; ci < hit.end; ci++) {
       const m = charMap[ci];
       if (!m) continue;
-      const it = inBlock[m.itemIdx];
-      x0pt = Math.min(x0pt, it.e + m.ratioStart * it.itemW);
-      x1pt = Math.max(x1pt, it.e + m.ratioEnd * it.itemW);
-      fUse = it.f; itemHUse = it.itemH;
+      const it = items[m.itemIdx];
+      const key = Math.round(it.f * 10);
+      const cur = lines.get(key) || { x0: Infinity, x1: -Infinity, f: it.f, h: it.itemH };
+      cur.x0 = Math.min(cur.x0, it.e + m.ratioStart * it.itemW);
+      cur.x1 = Math.max(cur.x1, it.e + m.ratioEnd * it.itemW);
+      lines.set(key, cur);
     }
-    if (!isFinite(x0pt)) continue;
-    const yTopPt = fUse + Math.abs(itemHUse) * 0.8;
-    const yBotPt = fUse - Math.abs(itemHUse) * 0.2;
-    rects.push(clampNormRect({
-      x0: x0pt / sourceW,
-      x1: x1pt / sourceW,
-      y0: (sourceH - yTopPt) / sourceH,
-      y1: (sourceH - yBotPt) / sourceH,
-    }));
+    for (const g of lines.values()) {
+      if (!isFinite(g.x0)) continue;
+      const yTopPt = g.f + Math.abs(g.h) * 0.8;
+      const yBotPt = g.f - Math.abs(g.h) * 0.2;
+      rects.push(clampNormRect({
+        x0: g.x0 / sourceW,
+        x1: g.x1 / sourceW,
+        y0: (sourceH - yTopPt) / sourceH,
+        y1: (sourceH - yBotPt) / sourceH,
+      }));
+    }
   }
-  return mergeNearbyRects(rects.filter(Boolean)).slice(0, 12);
+  return rects;
 }
 
 // ============ 引擎：改进墨迹（基于现有投影 profile，Otsu+宽度模型增强） ============

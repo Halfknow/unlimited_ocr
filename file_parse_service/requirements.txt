@@ -6,3 +6,5 @@ requests>=2.31.0
 PyMuPDF>=1.24.0
 Pillow>=10.0.0
 python-multipart>=0.0.9
+# 表格文本层重建的框线检测（app/table_grid.py）；缺失时自动降级为估算定位
+numpy>=1.24.0
