@@ -470,7 +470,7 @@ def _load_cjk_font():
 
 
 def _apply_table_grid(doc, middle_json: dict, spans_by_page: dict,
-                      coord_modes: dict) -> None:
+                      coord_modes: dict, pdf_bytes=None) -> None:
     """用框线网格重建表格 span，就地替换 spans_by_page 中的 html 估算 span。
 
     MinerU 的表格 span 只给整表 bbox + html，没有单元格坐标，按行高均分/列宽按字数
@@ -496,7 +496,8 @@ def _apply_table_grid(doc, middle_json: dict, spans_by_page: dict,
                                     coord_modes.get(page_idx, "pt"))
 
     try:
-        table_spans, taken, report = rebuild_table_spans(doc, middle_json, bbox_to_pt)
+        table_spans, taken, report = rebuild_table_spans(
+            doc, middle_json, bbox_to_pt, pdf_bytes)
     except Exception as e:        # 检测过程异常不应影响整体重建
         logger.warning("表格网格重建失败，沿用估算定位: %s", e)
         return
@@ -543,7 +544,7 @@ def rebuild_text_layer(pdf_bytes: bytes, middle_json) -> bytes:
     # 整页坐标体系必须在表格网格 span（已是 pt）混入之前判定，否则会污染 unit/pt 判据
     coord_modes = {pi: detect_coord_mode(sps, sps[0].get("page_size") if sps else None)
                    for pi, sps in spans_by_page.items()}
-    _apply_table_grid(doc, middle_json, spans_by_page, coord_modes)
+    _apply_table_grid(doc, middle_json, spans_by_page, coord_modes, pdf_bytes)
     font, font_source = _load_cjk_font()  # 优先 simhei.ttf（公文黑体），降级 china-s
     # 字体度量（归一化值，需 ×fontsize 得实际 pt）：用于把文本精确放入 bbox
     # 不同字体度量不同（simhei asc≈0.859, china-s asc≈1.043），这里动态读取保证字号计算正确

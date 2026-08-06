@@ -1,0 +1,82 @@
+# Unlimited-OCR file_parse 服务容器化部署
+#
+#   docker compose up -d --build      启动
+#   docker compose logs -f api        看日志
+#   浏览器打开 http://localhost:9009
+#
+# 容器内只跑两个无状态服务；两个重依赖都在容器外，通过 URL 指过去：
+#   - sglang  (:10000) Unlimited-OCR 推理，需要 GPU
+#   - MinerU  (:8000)  对比解析用
+# 默认按"跑在宿主机上"配置，走 host.docker.internal。若它们在别的机器或别的
+# compose 网络里，复制 .env.example 为 .env 覆盖这两个地址即可。
+
+name: uocr-file-parse
+
+x-host-gateway: &host-gateway
+  # Docker Desktop(Win/Mac) 自带 host.docker.internal；Linux 需要这条显式映射到网关，
+  # 否则容器里解析不到宿主机。Docker 20.10+ 支持 host-gateway。
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: uocr-file-parse-api:latest
+    container_name: uocr-api
+    restart: unless-stopped
+    <<: *host-gateway
+    environment:
+      # —— 容器外的推理服务 ——
+      SGLANG_URL: ${SGLANG_URL:-http://host.docker.internal:10000}
+      SGLANG_MODEL: ${SGLANG_MODEL:-Unlimited-OCR}
+      # —— 表格文本层重建 ——
+      # 多进程并行度。容器是 Linux、可用 fork，实测 x4 最优（6.3×）；设 0 关闭并行。
+      # 改大之前先把下面的 cpus 一起调大，否则进程互相抢核反而更慢。
+      FP_TABLE_WORKERS: ${FP_TABLE_WORKERS:-4}
+      # 分块推理的每块页数（受 sglang context-length 约束，见 AGENTS.md）
+      FP_MAX_PAGES_PER_CHUNK: ${FP_MAX_PAGES_PER_CHUNK:-4}
+      FP_LOG_LEVEL: ${FP_LOG_LEVEL:-INFO}
+    ports:
+      - "${API_PORT:-8001}:8001"
+    # 表格重建会 fork 出 FP_TABLE_WORKERS 个子进程做框线检测，配额要能容下，
+    # 否则并行退化成排队。内存主要是每页位图（约 2MB/页×并发页数）。
+    cpus: ${API_CPUS:-4.0}
+    mem_limit: ${API_MEM:-2g}
+    healthcheck:
+      # /health 会顺带探 sglang，探不到也返回 200（只是标记 sglang_ok=false），
+      # 所以这里只反映 file_parse 自身是否活着。
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/health',timeout=10)"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    image: uocr-file-parse-web:latest
+    container_name: uocr-web
+    restart: unless-stopped
+    <<: *host-gateway
+    environment:
+      PORT: 9009
+      # 走 compose 内部网络直连 api 容器，不经过宿主机端口
+      UOCR_URL: http://api:8001
+      # MinerU 在容器外
+      MINERU_URL: ${MINERU_URL:-http://host.docker.internal:8000}
+      HEALTH_TIMEOUT_MS: ${HEALTH_TIMEOUT_MS:-12000}
+    ports:
+      - "${WEB_PORT:-9009}:9009"
+    volumes:
+      # 解析快照：容器重建后要保留，且方便宿主机上直接用 eval 脚本分析
+      - ./snapshots:/app/snapshots
+      # 待解析的源文件（页面上的文件列表读这里）
+      - ./tests:/app/tests
+      - ./test_files:/app/test_files:ro
+    depends_on:
+      api:
+        condition: service_healthy

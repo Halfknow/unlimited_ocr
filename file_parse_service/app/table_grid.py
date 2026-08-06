@@ -22,6 +22,7 @@ text_layer 原先只能按"行高均分、列宽按各列文字总长加权"估�
 from __future__ import annotations
 
 import logging
+import os
 import re
 
 logger = logging.getLogger("file_parse.table_grid")
@@ -92,22 +93,54 @@ def parse_table_cells(html: str) -> tuple[list[Cell], int, int]:
 # 2. 位图长直线检测
 # ---------------------------------------------------------------------------
 
-def _long_run_mask(ink, k: int, axis: int):
-    """倍增腐蚀: 返回"沿 axis 存在长度 ≥k 的连续墨迹"的掩码。
+def _max_run(line) -> int:
+    """一维布尔数组里最长的连续 True 长度。"""
+    import numpy as np
+    if not line.any():
+        return 0
+    d = np.diff(np.concatenate(([False], line, [False])).astype(np.int8))
+    return int((np.flatnonzero(d < 0) - np.flatnonzero(d > 0)).max())
 
-    等价于 1×k 结构元素的形态学腐蚀，但只需 O(log k) 次数组与运算，纯 numpy 实现，
-    无需引入 opencv。相比"整行墨迹占比"的判据更抗局部噪声与断线。
+
+def _line_hits(ink, k: int, axis: int):
+    """沿 axis 找"存在长度 ≥k 连续墨迹"的行/列，返回一维布尔数组。
+
+    等价于 1×k 结构元素的形态学腐蚀后再沿该轴取 any，但改用两级判定，避免对整幅图
+    做 O(log k) 次全数组与运算（那是本模块最初的瓶颈，占检测耗时的大头）：
+
+      1. 分块预筛：把该方向切成 blk=k//2 长的对齐块，一次向量化 all 算出"哪些行/列
+         存在全墨迹块"。长度 ≥k 的 run 必然完整覆盖至少一个对齐块（任意长度 L 的区间
+         含 ⌊(L-blk+1)/blk⌋ 个完整对齐块，L≥k=2·blk 时该值 ≥1），所以这是必要条件，
+         不会漏检。文字行不可能有连续 blk（≈10% 页宽）的全墨迹，因此只有真正的框线
+         能进入候选，候选量从数千降到几十。
+      2. 只对候选逐条做精确的最长 run 检测。
+
+    结果与腐蚀实现逐位一致。
     """
-    er = ink
-    step = 1
-    while step < k and er.size:
-        adv = min(step, k - step)
-        if axis == 1:
-            er = er[:, :er.shape[1] - adv] & er[:, adv:]
-        else:
-            er = er[:er.shape[0] - adv, :] & er[adv:, :]
-        step += adv
-    return er
+    import numpy as np
+    h, w = ink.shape
+    n_along = w if axis == 1 else h        # run 延伸方向的长度
+    n_out = h if axis == 1 else w          # 输出维度
+    out = np.zeros(n_out, dtype=bool)
+    if k > n_along or ink.size == 0:
+        return out
+
+    blk = max(1, k // 2)
+    nb = n_along // blk
+    if nb == 0:
+        cand = np.arange(n_out)
+    elif axis == 1:
+        blocks = ink[:, :nb * blk].reshape(h, nb, blk).all(axis=2)
+        cand = np.flatnonzero(blocks.any(axis=1))
+    else:
+        blocks = ink[:nb * blk, :].reshape(nb, blk, w).all(axis=1)
+        cand = np.flatnonzero(blocks.any(axis=0))
+
+    for i in cand:
+        line = ink[i] if axis == 1 else ink[:, i]
+        if _max_run(line) >= k:
+            out[i] = True
+    return out
 
 
 def _group_centers(hits, merge_gap: int = MERGE_GAP) -> list[float]:
@@ -139,7 +172,14 @@ def _dedup_lines(vals: list[float], min_gap: float) -> list[float]:
 
 
 class PageInk:
-    """一页的墨迹位图（同页多个表格复用，避免重复渲染）。"""
+    """一页的墨迹位图（同页多个表格复用，避免重复渲染）。
+
+    整页渲染，不要改成 clip 到表格区域。渲染占整个重建流程约 77% 的耗时，裁掉页边
+    空白看似能省 40%，但扫描件每页是一整张位图，clip 会改变 MuPDF 对该图重采样的
+    窗口划分——实测同一区域有 13.6% 的像素、二值化后 16647 个像素与整页渲染不同，
+    墨迹总量少 4.4%，足以让细框线漏检、网格对账失败而降级。
+    同理也不要降 zoom 换速度。get_pixmap 不释放 GIL，多线程渲染实测无加速。
+    """
 
     def __init__(self, page, zoom: float = ZOOM):
         import fitz
@@ -172,10 +212,10 @@ def detect_grid(ink_page: PageInk, table_bbox) -> tuple[list[float], list[float]
     if ink.size == 0:
         return [], []
     h, w = ink.shape
-    hm = _long_run_mask(ink, max(20, int(w * LINE_RATIO)), axis=1)
-    vm = _long_run_mask(ink, max(20, int(h * LINE_RATIO)), axis=0)
-    ys = [clip[1] + v / ink_page.zoom for v in _group_centers(hm.any(axis=1))]
-    xs = [clip[0] + v / ink_page.zoom for v in _group_centers(vm.any(axis=0))]
+    hm = _line_hits(ink, max(20, int(w * LINE_RATIO)), axis=1)
+    vm = _line_hits(ink, max(20, int(h * LINE_RATIO)), axis=0)
+    ys = [clip[1] + v / ink_page.zoom for v in _group_centers(hm)]
+    xs = [clip[0] + v / ink_page.zoom for v in _group_centers(vm)]
     return _dedup_lines(ys, MIN_ROW_PT), _dedup_lines(xs, MIN_ROW_PT)
 
 
@@ -302,13 +342,17 @@ def build_group_spans(group: dict, ink_pages: dict,
     if not cells or nrows == 0 or ncols == 0:
         return {}, "html-empty"
 
-    # 1) 逐页检测网格
+    # 1) 逐页检测网格。pages_pt 是调用方预先换算好的 pt 坐标（并行时 group 需为纯数据，
+    #    bbox_to_pt 是闭包不可 pickle），未提供则在此按 bbox_to_pt 现算。
+    pages_pt = group.get("pages_pt")
+    if pages_pt is None:
+        pages_pt = [(pi, bbox_to_pt(pi, b) if bbox_to_pt else b)
+                    for pi, b in group["pages"]]
     grids = []
-    for pi, bbox in group["pages"]:
+    for pi, pt_bbox in pages_pt:
         ink = ink_pages.get(pi)
         if ink is None:
             return {}, f"no-page({pi})"
-        pt_bbox = bbox_to_pt(pi, bbox) if bbox_to_pt else bbox
         ys, xs = detect_grid(ink, pt_bbox)
         if len(ys) < 2 or len(xs) < 2:
             return {}, f"grid-too-few(p{pi} {len(ys)}x{len(xs)})"
@@ -382,25 +426,123 @@ def build_group_spans(group: dict, ink_pages: dict,
     return out, "ok"
 
 
-def rebuild_table_spans(doc, middle_json: dict, bbox_to_pt=None
+# --- 并行执行 ---------------------------------------------------------------
+# 渲染占重建耗时的大头且 get_pixmap 不释放 GIL（多线程实测零加速），只能靠多进程。
+# 各表格组彼此独立、用的是同一个 MuPDF，并行结果与串行逐位一致。
+#
+# 只在 fork 可用的平台启用（Linux 容器即生产环境）：fork 下子进程以 copy-on-write
+# 继承父进程，无需重新 import numpy/fitz；Windows 只能 spawn，每个子进程重新 import
+# 约 300ms 打底，实测 32 组仅 1.28×，不值得，直接走串行。
+_FORK_PDF: dict = {}      # fork 继承给子进程，避免把 PDF 字节 pickle 给每个 worker
+
+_MIN_GROUPS_FOR_MP = 6    # 组太少时进程调度开销盖过收益
+_MAX_WORKERS = 4          # 容器 CPU 配额通常有限，且 4 个 worker 已接近该场景的收益上限
+
+
+def _worker_count(n_groups: int) -> int:
+    """决定并行度。FP_TABLE_WORKERS=0 可关闭并行（回落串行）。"""
+    import multiprocessing as mp
+    env = os.environ.get("FP_TABLE_WORKERS")
+    if env is not None:
+        try:
+            want = int(env)
+        except ValueError:
+            want = _MAX_WORKERS
+        if want <= 0:
+            return 1
+    else:
+        want = _MAX_WORKERS
+    if n_groups < _MIN_GROUPS_FOR_MP:
+        return 1
+    if "fork" not in mp.get_all_start_methods():
+        return 1
+    return max(1, min(want, n_groups // 2, os.cpu_count() or 1))
+
+
+def _shard(groups: list, n: int) -> list[list]:
+    """把表格组分成 n 片。按组涉及的页数加权轮转，避免跨页大表堆在同一片。"""
+    shards: list[list] = [[] for _ in range(n)]
+    load = [0] * n
+    for g in sorted(groups, key=lambda x: -len(x["pages"])):
+        i = load.index(min(load))
+        shards[i].append(g)
+        load[i] += len(g["pages"])
+    return [s for s in shards if s]
+
+
+def _build_shard(doc, groups: list) -> list[tuple]:
+    """串行处理一批表格组，同页位图在批内复用。返回与 groups 等长的结果列表。"""
+    ink_pages: dict[int, PageInk] = {}
+    out = []
+    for g in groups:
+        for pi, _ in g["pages_pt"]:
+            if pi not in ink_pages and 0 <= pi < doc.page_count:
+                ink_pages[pi] = PageInk(doc[pi])
+        out.append(build_group_spans(g, ink_pages))
+    return out
+
+
+def _mp_worker(groups: list) -> list[tuple]:
+    """子进程入口：从 fork 继承的字节重开 PDF，处理一个分片。"""
+    import fitz
+    doc = fitz.open(stream=_FORK_PDF["bytes"], filetype="pdf")
+    try:
+        return _build_shard(doc, groups)
+    finally:
+        doc.close()
+
+
+def _run_groups(doc, groups: list, pdf_bytes) -> list[tuple]:
+    """并行（可用时）或串行地处理所有表格组，返回与 groups 等长的结果。"""
+    workers = _worker_count(len(groups)) if pdf_bytes else 1
+    if workers <= 1:
+        return _build_shard(doc, groups)
+    shards = _shard(groups, workers)
+    try:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+        _FORK_PDF["bytes"] = pdf_bytes
+        try:
+            with ProcessPoolExecutor(len(shards),
+                                     mp_context=mp.get_context("fork")) as ex:
+                packed = list(ex.map(_mp_worker, shards))
+        finally:
+            _FORK_PDF.pop("bytes", None)
+    except Exception as e:
+        # 进程池不可用/子进程异常都不该影响功能，直接串行重算
+        logger.info("表格并行重建不可用（%s），回落串行", e)
+        return _build_shard(doc, groups)
+    # 分片打乱了顺序，按 id 映射回原 groups 顺序
+    by_id = {}
+    for shard_groups, results in zip(shards, packed):
+        for g, r in zip(shard_groups, results):
+            by_id[id(g)] = r
+    return [by_id[id(g)] for g in groups]
+
+
+def rebuild_table_spans(doc, middle_json: dict, bbox_to_pt=None, pdf_bytes=None
                         ) -> tuple[dict[int, list], set[int], list[tuple]]:
     """入口: 为整份文档的表格重建 span。
 
     返回 (spans_by_page, 已接管的页集合, [(页列表, 状态), ...])。
     未接管的页由调用方沿用原估算算法，保证任何检测失败都能安全降级。
+    传入 pdf_bytes 时会在 fork 可用的平台上多进程并行（结果与串行完全一致）。
     """
     groups = collect_table_groups(middle_json.get("pdf_info") or [])
     if not groups:
         return {}, set(), []
-    need = {pi for g in groups for pi, _ in g["pages"] if pi < doc.page_count}
-    ink_pages = {pi: PageInk(doc[pi]) for pi in need}
+    # 预先换算 pt 坐标，使 group 成为可跨进程传递的纯数据
+    for g in groups:
+        g["pages_pt"] = [(pi, list(bbox_to_pt(pi, b)) if bbox_to_pt else list(b))
+                         for pi, b in g["pages"] if pi < doc.page_count]
+
+    results = _run_groups(doc, groups, pdf_bytes)
 
     out: dict[int, list] = {}
     taken: set[int] = set()
     report: list[tuple] = []
-    for g in groups:
+    for g, (spans, status) in zip(groups, results):
         pages = [pi for pi, _ in g["pages"]]
-        spans, status = build_group_spans(g, ink_pages, bbox_to_pt)
         report.append((pages, status))
         if status != "ok":
             logger.info("表格组 页%s 网格重建降级: %s", pages, status)

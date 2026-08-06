@@ -54,6 +54,28 @@ unlimited_ocr/
    └─ MinerU 服务 (8000)：用户本地起的真实 MinerU（对比基准）
 ```
 
+### 3.1 容器化部署（生产形态）
+
+`file_parse_service/docker-compose.yml` 编排前两个服务（`api` = file_parse:8001、
+`web` = Node:9009），**sglang 与 MinerU 都留在容器外**——前者要 GPU、后者通常是宿主机上
+已有的实例，容器只通过 URL 指过去：
+
+```bash
+cd file_parse_service && cp .env.example .env && docker compose up -d --build
+```
+
+- 容器访问宿主机走 `host.docker.internal`；Linux 靠 compose 里的
+  `extra_hosts: "host.docker.internal:host-gateway"` 提供，Docker Desktop 自带。
+  依赖若在别的机器就改 `.env`，若与本 compose 同网络则直接写服务名。
+- `web` 容器用 `http://api:8001` 走内部网络直连，不绕宿主机端口。
+- `snapshots/`、`tests/`、`test_files/` 挂卷，容器重建不丢数据。
+- **api 必须单 uvicorn worker**：`/file_parse` 靠进程内的 asyncio `parse_lock` 串行化
+  推理，多 worker 会让锁失效、并发打爆下游 sglang。表格重建的并行是在进程内部用
+  多进程做的，与 worker 数无关。
+- 容器是 Linux，表格重建的 fork 并行会生效，端到端约 0.8s/34 页；同一份文件在
+  Windows 本机跑约 1.8s（只能 spawn，代码自动退回串行）。**本地慢是预期的，不是 bug。**
+- 本机直跑（`start.bat` / PM2）与容器方式端口相同，两者不能同时开，否则 8001/9009 冲突。
+
 ## 关键约定（改代码前必读）
 
 ### 1. MinerU 兼容性是硬约束
@@ -142,11 +164,19 @@ MinerU 容器（`D:\open_source_project\2.3_doc_process\MinerU\docker\compose.ya
 - `extract_spans` 递归兼容三种 middle_json 结构：MinerU Pipeline/VLM 真实嵌套（`para_blocks → lines → spans`）、para_blocks 平铺（UOCR 简化版）、span 无 `content` 只有 `text`。`normalize_bbox_to_pt` auto 检测坐标范围（≤1 → 0-1 归一化；≤1000 → 0-1000；否则 pt），并按 middle_json `page_size` 与实际 PDF 页面比例二次换算（防 PDF 缩放）。
 - **空壳 block 回填（跨页落段修复）**：MinerU 偶尔在 `para_blocks` 留下 `lines=[]` 的 `type=text` 空壳 block（跨页落段、版面重排段落），真实内容在同页 `preproc_blocks` 里。`extract_spans` 遍历完 para+discarded 后，对每个 text 空壳按 bbox（IoU≥0.7）从 `preproc_blocks` 找匹配 block，`_walk_block` 回填其 lines/spans。image 类型空壳不回填。**不要**用全局 bbox IoU 对所有 preproc span 去重——实测 MinerU 会把不同段落标到同位置（IoU>0.9 但内容无关），误判会丢字。只补"para 明确留了空壳"的位置。
 - **表格框线网格定位（`app/table_grid.py`，表格内文字精确定位）**：MinerU pipeline 后端把表格 OCR 结果压成单个 `type=table` span，文字全在 `html` 字段（`<table><tr><td>...`），**无 `content` 键，无单元格级 bbox**，只有整表 bbox。早期实现按"列宽 ∝ 各列文字总长加权、行高均分"估算单元格 bbox（`_parse_table_html` + `_estimate_cell_bboxes`，现作为降级路径保留），实测在公文任务分解表上偏差很大：命中框中位高度 6.8pt（真实字高约 11pt）、46% 的框落在空白处，表现为绿框普遍偏在文字下方、窄成一条下划线。现改为从页面位图还原**真实**网格，三步：
-  1. **长直线检测**：灰度二值化（阈值 200——扫描件框线偏浅，170 会漏检约 30% 的线）后用倍增腐蚀求"连续墨迹长度 ≥ 20% 边长"的行/列，得到真实行列边界。纯 numpy，无需 opencv。
+  1. **长直线检测**：灰度二值化（阈值 200——扫描件框线偏浅，170 会漏检约 30% 的线）后求"连续墨迹长度 ≥ 20% 边长"的行/列，得到真实行列边界。纯 numpy，无需 opencv。两级判定：先把该方向切成 `k//2` 的对齐块，一次向量化 `all` 筛出"存在全墨迹块"的行/列（长度 ≥k 的 run 必然完整覆盖至少一个对齐块，是必要条件；文字行不可能有连续 10% 页宽的全墨迹，故候选量从数千降到几十），再对候选逐条做精确的最长 run 检测。早期用倍增腐蚀（O(log k) 次全数组与运算）实测 248ms，改两级判定后 38.8ms（6.4×），结果逐位一致。
   2. **网格对账**：检出的行数/列数与 html 的行数/列数比对，一致才采用。`parse_table_cells` 用占位矩阵展开 `rowspan/colspan`（旧的 `_parse_table_html` 忽略 span 属性，合并单元格之后的行会整体左移错位）。表格识别模型常给末列多加 `colspan=2` 伪影，仅当越界 cell 全部起始于末列时 clamp，否则判为竖线漏检并降级。
   3. **单元格内墨迹行对齐**：cell 区域内做墨迹行投影得到真实文字行带，按各行墨迹宽度比例把 cell 文本切到对应行上（中文每行字数 ∝ 行宽，比按行数均分更贴合真实断行）。
-  实测（2026 年政府工作报告任务分解，34 页、400 个查询词）：命中框内墨迹密度 7.4%→24.5%（3.3×），错位框（密度<5%）46.2%→0.5%，框高中位 6.8pt→10.7pt，命中率维持 100%。耗时约 1.7s/34 页。
+  实测（2026 年政府工作报告任务分解，34 页、400 个查询词）：命中框内墨迹密度 7.4%→24.5%（3.3×），错位框（密度<5%）46.2%→0.5%，框高中位 6.8pt→10.7pt，命中率维持 100%。耗时约 1.7s/34 页，其中渲染 668ms、检测+生成 130ms、文本写入与 save 578ms。
+  **单页渲染耗时压不掉，别再试**（都验证过）：① 降 zoom——zoom=1.5 时 32 组只剩 10 组能通过网格对账、密度掉到 11%，zoom=1.0 全部降级、指标直接退回优化前，细框线在低 dpi 下断裂是硬约束；② clip 到表格区域——看似省 40%，但扫描件每页是一整张位图，clip 改变 MuPDF 重采样的窗口划分，同区域 13.6% 的像素与整页渲染不同、墨迹总量少 4.4%，同样会让线检测失效；③ 多线程——`get_pixmap` 不释放 GIL，2/4/8 线程实测与单线程持平；④ 换渲染库——pypdfium2 单线程 1118ms 比 PyMuPDF 的 501ms 慢 2.2×，它虽释放 GIL 但 PDFium 非线程安全，多线程实测直接崩在 `WinError 0xc000001d`；直接用 PIL 解码嵌入图更慢（1610ms），且页图是 PNG 使 `draft()` 失效、缩放算法不同导致墨迹量差 22%。
+
+  **只有多进程有效**（见下节）。
   **任一环节对不上都保持旧的估算结果不变**（无框线表格、行列数与 html 不符、numpy 缺失均自动降级），只增不减。评估脚本见 `eval_table_textlayer.py`。
+- **表格重建的多进程并行**：各表格组彼此独立、用的是同一个 MuPDF，并行结果与串行**逐位一致**（已验证）。`_run_groups` 按组的页数加权分片，每个子进程只 `fitz.open` 一次、组内同页位图复用。
+  **只在 fork 可用的平台启用**（Linux 容器即生产）：fork 下子进程以 copy-on-write 继承父进程，无需重新 import numpy/fitz；Windows 只能 spawn，每子进程重新 import 约 300ms 打底，实测 32 组仅 1.28×，故直接走串行——**本地开发机看不到并行效果是预期的**，别以为没生效。
+  Linux 容器实测（32 组、32 核）：串行 1024ms → x2 377ms(2.72×) → **x4 162ms(6.34×)** → x8 233ms(4.40×)，超过 4 个进程反而变慢，故 `_MAX_WORKERS=4`。端到端 `rebuild_text_layer` 2060ms → 1373ms。
+  `FP_TABLE_WORKERS` 可调并行度，**设 0 关闭并行**（怀疑并发问题时的第一手段）；表格组少于 6 个时自动串行（调度开销盖过收益）。
+  fork 发生在 FastAPI 的多线程进程里，理论上有"其他线程持锁时 fork 导致子进程死锁"的风险；已在 4 个竞争线程下实测均正常（子进程只做 `fitz.open`+numpy，不碰 logging 等带锁设施）。真出问题就用 `FP_TABLE_WORKERS=0` 关掉。
 - **写入性能**：`rebuild_text_layer` 对每个 span 用**整段 `tw.append`** 一次写入（render_mode=3 不可见，字间距只影响视觉不影响搜索）。早期为控制 justify 间距用逐字 append，实测每次调用 ~120μs 固定开销，2000+ 字占重建耗时 70%+；改整段后降到 ~7μs/字，重建提速约 2 倍（~370ms→~150ms）。字号由 bbox 高度约束，超宽则按宽度比例缩小。**不要再退回逐字写入**——除非未来要支持可见文本层且需要精确字间距。
 - 重建后前端把 Blob URL 加载到 pdf.js 预览（`loadPdfPreviewFromUrl` 复用），标记 `textLayerRebuilt=true`，自动切到「PDF文本层」引掣，搜索即可命中真实墨迹位置（绿框）。`rebuiltPdfUrl` 在切换文件/后端/历史快照时由 `clearPdfPreview → clearRebuiltTextLayer` 释放，避免内存泄漏。
 - `/rebuild_text_layer` 是独立路由（纯 PDF 加工，**不调 sglang/MinerU**），不破坏 `/file_parse` 的 MinerU 兼容入参出参。复用 `parse_lock` 串行 + 线程池避免抢资源。仅支持单个 PDF，图片不支持。

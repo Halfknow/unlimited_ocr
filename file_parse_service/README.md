@@ -25,21 +25,60 @@ file_parse_service/
 │   ├── style.css
 │   └── app.js
 ├── server.js            # Node 零依赖: 静态托管 + 双后端代理
+├── docker/
+│   ├── api.Dockerfile   # Python file_parse 镜像
+│   └── web.Dockerfile   # Node 网页/代理镜像
+├── docker-compose.yml   # 两服务编排（sglang/MinerU 在容器外）
+├── .env.example         # 复制为 .env 覆盖地址与端口
 ├── requirements.txt
-├── start.bat            # Windows 一键启动
+├── start.bat            # Windows 一键启动（本机方式）
+├── eval_table_textlayer.py  # 表格文本层定位精度评估
 └── README.md
 ```
 
 ## 快速启动
 
-### 1. 安装依赖
+### 方式 A：Docker Compose（推荐，生产用这个）
+
+```bash
+cd file_parse_service
+cp .env.example .env      # 按需改 SGLANG_URL / MINERU_URL / 端口
+docker compose up -d --build
+```
+
+打开 **http://localhost:9009**。
+
+容器里只跑两个无状态服务（`api` = file_parse:8001，`web` = 网页与代理:9009），
+**sglang 与 MinerU 都在容器外**——默认按"跑在宿主机上"配置，走 `host.docker.internal`
+（Linux 由 compose 里的 `extra_hosts: host-gateway` 提供）。它们在别的机器就改 `.env`
+里的地址；若与本 compose 同在一个 docker 网络，直接写对方服务名即可。
+
+`snapshots/`、`tests/`、`test_files/` 以卷挂载，容器重建不丢数据，宿主机上仍可直接用
+`eval_table_textlayer.py` 分析快照。
+
+常用命令：
+
+```bash
+docker compose logs -f api
+docker compose up -d --build api
+docker compose down
+```
+
+> 容器是 Linux，表格文本层重建会用 fork 多进程并行（实测 6.3×，端到端约 0.8s/34 页；
+> 同一份文件在 Windows 上跑约 1.8s，因为 Windows 只能 spawn、代码会自动退回串行）。
+> 并行度由 `FP_TABLE_WORKERS` 控制，**怀疑并发问题就设 0 关掉**。
+> 调大它时记得同步调大 `API_CPUS`，否则子进程互相抢核反而更慢。
+
+### 方式 B：本机直接跑
+
+#### 1. 安装依赖
 ```bash
 cd file_parse_service
 pip install -r requirements.txt   # fastapi uvicorn PyMuPDF Pillow python-multipart requests
 # Node 无需安装依赖（server.js 仅用内置模块）
 ```
 
-### 2. 一键启动（Windows）
+#### 2. 一键启动（Windows）
 双击 `start.bat`，或手动分别启动：
 ```bash
 # 终端1: Python file_parse 服务 (8001)
@@ -49,10 +88,10 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8001
 node server.js
 ```
 
-### 3. 打开网页
+#### 3. 打开网页
 浏览器访问 **http://localhost:9009**
 
-### 前置服务
+#### 前置服务
 - **Unlimited-OCR sglang 服务** 需运行在 `http://127.0.0.1:10000`（见 `../sglang_docker`）
 - **MinerU 服务**（可选，对比用）运行在 `http://127.0.0.1:8000`：
   ```
@@ -144,3 +183,6 @@ sglang 返回的 Unlimited-OCR 原始输出（`skip_special_tokens=false` 保留
 | `UOCR_URL` (Node) | http://127.0.0.1:8001 | 我们的 file_parse 地址 |
 | `MINERU_URL` (Node) | http://127.0.0.1:8000 | MinerU 地址 |
 | `FP_LOG_LEVEL` | INFO | Python 日志级别 |
+| `FP_TABLE_WORKERS` | 4 | 表格文本层重建的多进程并行度；**0 = 关闭并行**。仅在支持 fork 的平台（Linux 容器）生效，Windows 自动串行 |
+| `FP_MAX_PAGES_PER_CHUNK` | 4 | 分块推理的每块页数（受 sglang context-length 约束）|
+| `API_CPUS` / `API_MEM` | 4.0 / 2g | 仅 compose：api 容器的 CPU/内存配额，应 ≥ `FP_TABLE_WORKERS` |

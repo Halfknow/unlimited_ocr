@@ -1,0 +1,23 @@
+# 构建上下文瘦身：数据、日志、编译产物都不进镜像
+snapshots/
+tests/
+test_files/
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+
+# 容器化配置自身
+docker-compose.yml
+docker/
+.env
+.env.example
+
+# 仅本机使用
+start.bat
+batch_test.py
+batch_test_result.json
+eval_table_textlayer.py
+README.md
